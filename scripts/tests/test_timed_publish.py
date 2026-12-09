@@ -50,13 +50,15 @@ tp = _load()
 
 
 async def _registered_sleeper(registry, topic_key):
-    """A stand-in timed loop that registers itself and sleeps forever, so
-    tests can observe registry begin/end and cancellation in isolation."""
-    registry.begin(topic_key)
+    """A stand-in timed loop that registers itself and sleeps (it wakes when
+    stopped), so tests can observe registry begin/end and stopping in
+    isolation. Returns the reason it was stopped (None if it ran out)."""
+    signal = registry.begin(topic_key)
     try:
-        await asyncio.sleep(30.0)
+        await signal.sleep(30.0)
+        return signal.stopped_by
     finally:
-        registry.end(topic_key)
+        registry.end(topic_key, signal)
 
 
 # ---------------------------------------------------------------- validation
@@ -70,6 +72,19 @@ def test_duration_above_maximum_is_rejected():
 
 def test_duration_at_maximum_is_accepted():
     assert tp.validate_timed_publish_args(10.0, tp.MAX_PUBLISH_DURATION_SEC) is None
+
+
+def test_frequency_above_maximum_is_rejected():
+    assert tp.MAX_PUBLISH_FREQUENCY_HZ == 1000.0
+    error = tp.validate_timed_publish_args(tp.MAX_PUBLISH_FREQUENCY_HZ + 0.5, 1.0)
+    assert error is not None
+    assert "frequency" in error.lower()
+    assert "1000" in error
+    assert "frequency" in tp.validate_timed_publish_args(1_000_000.0, 2.0).lower()
+
+
+def test_frequency_at_maximum_is_accepted():
+    assert tp.validate_timed_publish_args(tp.MAX_PUBLISH_FREQUENCY_HZ, 1.0) is None
 
 
 def test_duration_and_frequency_must_be_positive():
@@ -96,10 +111,25 @@ def test_single_publish_has_nothing_to_validate():
 # ------------------------------------------------------------------- registry
 
 
-def test_key_normalizes_bare_and_absolute_names():
-    assert tp.TimedPublishRegistry.key_for("cmd_vel") == "/cmd_vel"
-    assert tp.TimedPublishRegistry.key_for("/cmd_vel") == "/cmd_vel"
-    assert tp.TimedPublishRegistry.key_for(" /cmd_vel ") == "/cmd_vel"
+class _FakeNode:
+    """Stands in for a node: the registry key is whatever ROS resolves."""
+
+    def __init__(self, namespace):
+        self.namespace = namespace
+
+    def resolve_topic_name(self, name):
+        return name if name.startswith("/") else f"{self.namespace}/{name}"
+
+
+def test_key_is_the_name_ros_resolved():
+    default_ns = _FakeNode("")
+    assert tp.TimedPublishRegistry.key_for(default_ns, "cmd_vel") == "/cmd_vel"
+    assert tp.TimedPublishRegistry.key_for(default_ns, "/cmd_vel") == "/cmd_vel"
+    assert tp.TimedPublishRegistry.key_for(default_ns, " /cmd_vel ") == "/cmd_vel"
+    robot = _FakeNode("/robot1")
+    assert tp.TimedPublishRegistry.key_for(robot, "cmd_vel") == "/robot1/cmd_vel"
+    assert tp.TimedPublishRegistry.key_for(robot, "/robot1/cmd_vel") == "/robot1/cmd_vel"
+    assert tp.TimedPublishRegistry.key_for(robot, "/cmd_vel") == "/cmd_vel"
 
 
 def test_begin_registers_and_cancels_the_previous_loop():
@@ -110,14 +140,12 @@ def test_begin_registers_and_cancels_the_previous_loop():
         assert registry.active_topics() == ["/t"]
 
         second = asyncio.create_task(_registered_sleeper(registry, "/t"))
-        # 'second' starting cancels 'first' before doing anything else.
-        with pytest.raises(asyncio.CancelledError):
-            await first
+        # 'second' starting stops 'first' before doing anything else.
+        assert await first == "newer_publish"
         await asyncio.sleep(0.01)
         assert registry.active_topics() == ["/t"]
         assert registry.cancel("/t") is True  # 'second' is still registered
-        with pytest.raises(asyncio.CancelledError):
-            await second
+        assert await second == "cancel_active_publish"
         await asyncio.sleep(0.01)
         assert registry.active_topics() == []
 
@@ -131,8 +159,8 @@ def test_cancel_reports_whether_a_loop_was_registered():
         task = asyncio.create_task(_registered_sleeper(registry, "/cmd_vel"))
         await asyncio.sleep(0.01)
         assert registry.cancel("/cmd_vel") is True
-        with pytest.raises(asyncio.CancelledError):
-            await task
+        assert registry.cancel("/cmd_vel") is False  # already stopped
+        assert await task == "cancel_active_publish"
 
     asyncio.run(scenario())
 
@@ -146,16 +174,14 @@ def test_replaced_loop_teardown_keeps_successor_registered():
         await asyncio.sleep(0.01)
         second = asyncio.create_task(_registered_sleeper(registry, "/t"))
 
-        with pytest.raises(asyncio.CancelledError):
-            await first  # first's finally runs here, after second began
+        assert await first == "newer_publish"  # first's finally runs here, after second began
         await asyncio.sleep(0.01)
 
         assert registry.active_topics() == ["/t"], (
             "the replaced loop unregistered its successor"
         )
         assert registry.cancel("/t") is True, "successor is no longer stoppable"
-        with pytest.raises(asyncio.CancelledError):
-            await second
+        assert await second == "cancel_active_publish"
 
     asyncio.run(scenario())
 
@@ -301,12 +327,70 @@ def test_stop_message_is_never_followed_by_an_old_loop_message():
         assert registry.cancel("/cmd_vel") is True
         records.append("STOP")
 
-        with pytest.raises(asyncio.CancelledError):
-            await loop_task
+        outcome = await loop_task  # stopped loops return normally
+        assert outcome["stopped_by"] == "cancel_active_publish"
         await asyncio.sleep(0.05)  # any straggler publish would land here
 
         assert records[-1] == "STOP", records
         assert "move" not in records[records.index("STOP"):], records
+
+    asyncio.run(scenario())
+
+
+def test_loop_already_runnable_when_stopped_does_not_publish_again():
+    """F1, the hard case: the old loop is not asleep but already scheduled to
+    run (its wait has finished) at the moment a stopper sets the flag and
+    publishes. It must see the flag before its next publish."""
+    async def scenario():
+        registry = tp.TimedPublishRegistry()
+        records = []
+
+        async def always_ready(_seconds):
+            await asyncio.sleep(0)  # the loop is runnable at every step
+
+        loop_task = asyncio.create_task(
+            tp.run_registered_timed_publish(
+                registry,
+                "/cmd_vel",
+                lambda: records.append("move"),
+                frequency=100.0,
+                duration=30.0,
+                sleep=always_ready,
+            )
+        )
+        while len(records) < 3:
+            await asyncio.sleep(0)
+
+        assert registry.cancel("/cmd_vel", "newer_publish") is True
+        records.append("STOP")  # no await between the stop and this publish
+
+        outcome = await loop_task
+        assert outcome["stopped_by"] == "newer_publish"
+        assert records[-1] == "STOP", records
+        assert "move" not in records[records.index("STOP"):], records
+
+    asyncio.run(scenario())
+
+
+def test_stopped_loop_wakes_from_its_wait_and_returns_normally():
+    async def scenario():
+        registry = tp.TimedPublishRegistry()
+        calls = []
+        loop = asyncio.get_running_loop()
+
+        task = asyncio.create_task(
+            tp.run_registered_timed_publish(
+                registry, "/t", lambda: calls.append(1), frequency=0.01, duration=30.0
+            )
+        )
+        await asyncio.sleep(0.05)  # the first publish is done, a 100 s wait started
+        started = loop.time()
+        registry.cancel("/t", "cancel_active_publish")
+        outcome = await asyncio.wait_for(task, timeout=1.0)
+        assert loop.time() - started < 0.5, "the stopped loop did not wake from its wait"
+        assert outcome["stopped_by"] == "cancel_active_publish"
+        assert outcome["published_count"] == len(calls) == 1
+        assert registry.active_topics() == []
 
     asyncio.run(scenario())
 
@@ -339,8 +423,7 @@ def test_replacement_timed_publish_never_publishes_after_the_new_loop():
                 duration=0.2,
             )
         )
-        with pytest.raises(asyncio.CancelledError):
-            await old
+        assert (await old)["stopped_by"] == "newer_publish"
         await new
 
         first_new = records.index("new")

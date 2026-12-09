@@ -43,6 +43,7 @@ from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
 from .timed_publish import (
+    STOPPED_BY_NEWER_PUBLISH,
     TimedPublishRegistry,
     run_registered_timed_publish,
     validate_timed_publish_args,
@@ -1258,22 +1259,28 @@ class _MCPStreamSession:
             msg_instance = msg_class()
             set_message_fields(msg_instance, data)
 
+            # The registry key is the topic name as ROS resolved it, so every
+            # spelling of one topic (relative, absolute, remapped) is one key.
+            topic_key = self._timed_publish_registry.key_for(self.node, topic_name)
+
             if timed_publish:
                 # The loop runs on the server's event loop inside this
                 # request's own task (the tool dispatches publish through
-                # run_tool_async): cancelling the request, or a newer publish
-                # on this topic, cancels the loop; the stop message published
-                # by that newer call can never be followed by a message of
-                # this loop. See server/timed_publish.py.
+                # run_tool_async): cancelling the request cancels the loop;
+                # a newer publish on this topic, or cancel_active_publish,
+                # stops it through its stop flag so this call still returns a
+                # result. The stop message published by that newer call can
+                # never be followed by a message of this loop. See
+                # server/timed_publish.py.
                 outcome = await run_registered_timed_publish(
                     self._timed_publish_registry,
-                    self._timed_publish_registry.key_for(topic_name),
+                    topic_key,
                     lambda: pub.publish(msg_instance),
                     frequency=frequency,
                     duration=duration,
                     context_ok=self.node.context.ok,
                 )
-                return {
+                result = {
                     "status": "published",
                     "data": data,
                     "published_count": outcome["published_count"],
@@ -1281,14 +1288,19 @@ class _MCPStreamSession:
                     "duration": duration,
                     "elapsed_sec": outcome["elapsed_sec"],
                 }
+                if outcome["stopped_by"]:
+                    # Stopped by a newer publish or cancel_active_publish:
+                    # a normal result, so this call's client gets a reply
+                    # (a request that ends as CancelledError gets none).
+                    result["status"] = "stopped"
+                    result["stopped_by"] = outcome["stopped_by"]
+                return result
             else:
                 # Single publish; stop a timed publish running on this topic
-                # first. There is no await between the cancel and this
+                # first. There is no await between the stop and this
                 # publish, so the stop command is the last message on the
                 # topic.
-                self._timed_publish_registry.cancel(
-                    self._timed_publish_registry.key_for(topic_name)
-                )
+                self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
                 pub.publish(msg_instance)
                 return {"status": "published", "data": data}
 
@@ -1303,10 +1315,15 @@ class _MCPStreamSession:
 
     def cancel_timed_publish(self, topic_name: str) -> dict:
         """Stop the timed publish running on ``topic_name`` without publishing
-        anything (the stopped request then ends as cancelled). Returns whether
-        a loop was actually running. Must be called on the event loop."""
-        topic_key = self._timed_publish_registry.key_for(topic_name)
-        was_active = self._timed_publish_registry.cancel(topic_key)
+        anything (the stopped request returns ``status: "stopped"``). Returns
+        whether a loop was actually running. Must be called on the event loop."""
+        try:
+            topic_key = self._timed_publish_registry.key_for(self.node, topic_name)
+        except Exception:
+            # A name ROS rejects cannot have a running loop.
+            was_active = False
+        else:
+            was_active = self._timed_publish_registry.cancel(topic_key)
         return {
             "status": "cancel_requested" if was_active else "no_active_timed_publish",
             "topic": topic_name,

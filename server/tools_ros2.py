@@ -22,7 +22,7 @@ import threading
 
 from . import toolhandler
 from . import ros2_manager
-from .timed_publish import MAX_PUBLISH_DURATION_SEC
+from .timed_publish import MAX_PUBLISH_DURATION_SEC, MAX_PUBLISH_FREQUENCY_HZ
 
 _ros_instance = None
 # Tool handlers run concurrently in worker threads (server.call_tool uses
@@ -367,9 +367,13 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
             while the server keeps serving other tool calls. Only one continuous publish runs per topic
             at a time. A running continuous publish is stopped by publishing to the same topic again —
             e.g. a zero-velocity command — or by calling this tool with cancel_active_publish=true;
-            the stopped call then ends as a cancelled request and the stop message is guaranteed to be
-            the last published message. Cancelling this request also stops the loop.
-            duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds.""",
+            the stopped call then returns a normal result with status "stopped" (and stopped_by
+            "newer_publish" or "cancel_active_publish") and the stop message is guaranteed to be
+            the last published message. Cancelling this request also stops the loop. The topic is
+            matched by the name ROS resolves, so a relative and an absolute name of the same topic
+            stop each other.
+            duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds and frequency at
+            {MAX_PUBLISH_FREQUENCY_HZ:g} Hz.""",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -387,7 +391,8 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
                     },
                     "frequency": {
                         "type": "number",
-                        "description": "Optional: Publish frequency in Hz (messages per second). If provided with duration, publishes repeatedly.",
+                        "maximum": MAX_PUBLISH_FREQUENCY_HZ,
+                        "description": f"Optional: Publish frequency in Hz (messages per second, maximum {MAX_PUBLISH_FREQUENCY_HZ:g}). If provided with duration, publishes repeatedly.",
                     },
                     "duration": {
                         "type": "number",

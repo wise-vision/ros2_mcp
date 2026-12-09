@@ -22,7 +22,7 @@ from mcp.types import (
 import json
 import threading
 
-from .timed_publish import MAX_PUBLISH_DURATION_SEC
+from .timed_publish import MAX_PUBLISH_DURATION_SEC, MAX_PUBLISH_FREQUENCY_HZ
 from .toolhandler import ToolHandler
 
 _ros_extended: ExtendedROS2Manager | None = None
@@ -135,7 +135,10 @@ class PublishMultipleTopicsTool(ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="Publish messages to multiple ROS 2 topics simultaneously with optional frequency and duration.",
+            description=(
+                "Publish messages to multiple ROS 2 topics simultaneously with optional frequency and duration. "
+                f"Duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds and frequency at {MAX_PUBLISH_FREQUENCY_HZ:g} Hz."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -153,7 +156,8 @@ class PublishMultipleTopicsTool(ToolHandler):
                                 },
                                 "frequency": {
                                     "type": "number",
-                                    "description": "Publishing frequency in Hz (optional)",
+                                    "maximum": MAX_PUBLISH_FREQUENCY_HZ,
+                                    "description": f"Publishing frequency in Hz (optional, maximum {MAX_PUBLISH_FREQUENCY_HZ:g})",
                                     "default": 1.0,
                                 },
                                 "duration": {

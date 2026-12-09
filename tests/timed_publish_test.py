@@ -49,6 +49,10 @@ def _ensure_rclpy():
 
 def _new_manager(mock_node_cls) -> ROS2Manager:
     mock_node = MagicMock()
+    # A mock node has no ROS name resolution; mimic it for the default
+    # namespace (the namespaced case runs on a real node in
+    # tests/timed_publish_live_test.py).
+    mock_node.resolve_topic_name.side_effect = lambda name: name if name.startswith("/") else f"/{name}"
     mock_node_cls.return_value = mock_node
     manager = ROS2Manager()
     # Skip the container discovery warm-up (it would spin the mocked node for
@@ -178,8 +182,11 @@ def test_single_publish_to_same_topic_stops_and_orders(mock_node_cls):
             )
             assert stop["status"] == "published"
 
-            with pytest.raises(asyncio.CancelledError):
-                await timed
+            # The stopped call returns a normal result (an MCP client gets no
+            # reply for a request that ends as CancelledError).
+            stopped = await timed
+            assert stopped["status"] == "stopped"
+            assert stopped["stopped_by"] == "newer_publish"
 
         asyncio.run(scenario())
         time.sleep(0.05)  # any late publish of the stopped loop would land here
@@ -228,8 +235,9 @@ def test_cancel_active_publish_tool_stops_running_timed_publish(mock_node_cls):
             assert cancel_result["status"] == "cancel_requested"
             assert cancel_result["was_active"] is True
 
-            with pytest.raises(asyncio.CancelledError):
-                await timed
+            stopped = await timed
+            assert stopped["status"] == "stopped"
+            assert stopped["stopped_by"] == "cancel_active_publish"
 
         asyncio.run(scenario())
         publish_count = timed_pub.publish.call_count
@@ -344,8 +352,7 @@ def test_timed_publishes_on_different_topics_run_concurrently(mock_node_cls):
             for topic in topics:
                 assert manager.cancel_timed_publish(topic)["was_active"] is True
             for topic in topics:
-                with pytest.raises(asyncio.CancelledError):
-                    await tasks[topic]
+                assert (await tasks[topic])["status"] == "stopped"
 
         asyncio.run(scenario())
     finally:
@@ -375,6 +382,34 @@ def test_publish_multiple_topics_rejects_over_max_duration(mock_node_cls):
         )
         assert result["/multi"].startswith("Invalid config")
         assert "300" in result["/multi"]
+        manager.node.create_publisher.assert_not_called()
+    finally:
+        if rclpy.ok():
+            rclpy.shutdown()
+
+
+@patch.object(_rm, "ServiceNode")
+def test_publish_multiple_topics_rejects_over_max_frequency(mock_node_cls):
+    _ensure_rclpy()
+    try:
+        manager = _new_manager(mock_node_cls)
+        ros = ExtendedROS2Manager(base_manager=manager)
+
+        result = asyncio.run(
+            ros.publish_multiple_topics(
+                [
+                    {
+                        "topic_name": "/multi",
+                        "message_type": "std_msgs/msg/String",
+                        "data": {"data": "x"},
+                        "frequency": 1_000_000.0,
+                        "duration": 2.0,
+                    }
+                ]
+            )
+        )
+        assert result["/multi"].startswith("Invalid config")
+        assert "frequency" in result["/multi"].lower()
         manager.node.create_publisher.assert_not_called()
     finally:
         if rclpy.ok():

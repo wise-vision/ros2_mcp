@@ -242,8 +242,9 @@ class ExtendedROS2Manager:
         base = self.base_manager
         # Each topic's loop is an asyncio task registered in the same registry
         # as ros2_topic_publish: a later publish on the same topic (or
-        # cancel_active_publish) cancels it, and cancelling this request
-        # cancels every loop. See server/timed_publish.py.
+        # cancel_active_publish) stops it (that loop then just ends, this call
+        # still returns), and cancelling this request cancels every loop. See
+        # server/timed_publish.py.
         registry = base._timed_publish_registry
 
         publishers = []  # publishers whose loops we must destroy at the end
@@ -282,7 +283,8 @@ class ExtendedROS2Manager:
                 msg_instance = msg_class()
                 set_message_fields(msg_instance, data)
 
-                topic_key = registry.key_for(topic_name)
+                # Key = the topic name as ROS resolved it (namespace, remaps).
+                topic_key = registry.key_for(base.node, topic_name)
                 loop_tasks.append(
                     asyncio.create_task(
                         run_registered_timed_publish(
