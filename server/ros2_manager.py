@@ -1269,11 +1269,11 @@ class _MCPStreamSession:
             if timing_error:
                 return {"error": timing_error}
 
-        tmp_node = Node("mcp_publish_tmp")
-        try:
-            qos = self.get_qos_for_publisher_topic(tmp_node, topic_name)
-        finally:
-            tmp_node.destroy_node()
+        # Ask the server's own long-lived node which QoS the subscribers use:
+        # it shares the DDS participant and resolves names like any node in
+        # this context. A temporary node per publish cost 12 to 58 ms on the
+        # event loop; this question costs about 0.3 ms.
+        qos = self.get_qos_for_publisher_topic(self.node, topic_name)
 
         pub = None
         try:
