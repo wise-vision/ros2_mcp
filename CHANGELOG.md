@@ -63,6 +63,12 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   `floor(duration x frequency) + 1` messages, and two messages are never closer than one interval minus a tolerance of
   at most 1 ms (and at most half an interval, so 0.5 ms at the 1000 Hz cap). A late wake is never made up for with a
   burst, so a loaded server can publish slower than asked, never faster.
+- A single `ros2_topic_publish` could be lost although the tool answered `published`: its publisher was removed
+  right after publishing, before reliable subscribers had acknowledged the message (a "stop" sent as the first
+  publish after a fresh server start was lost in 2 of 40 starts). It now waits, without blocking the server and
+  for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
+  The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
+  acknowledged in time (the status stays `published`).
 
 ## 2610 (2026-09-29)
 

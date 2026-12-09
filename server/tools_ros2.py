@@ -22,7 +22,11 @@ import threading
 
 from . import toolhandler
 from . import ros2_manager
-from .timed_publish import MAX_PUBLISH_DURATION_SEC, MAX_PUBLISH_FREQUENCY_HZ
+from .timed_publish import (
+    MAX_PUBLISH_DURATION_SEC,
+    MAX_PUBLISH_FREQUENCY_HZ,
+    PUBLISH_ACK_TIMEOUT_SEC,
+)
 
 _ros_instance = None
 # Tool handlers run concurrently in worker threads (server.call_tool uses
@@ -373,7 +377,9 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
             matched by the name ROS resolves, so a relative and an absolute name of the same topic
             stop each other.
             duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds and frequency at
-            {MAX_PUBLISH_FREQUENCY_HZ:g} Hz.""",
+            {MAX_PUBLISH_FREQUENCY_HZ:g} Hz.
+
+            A single publish waits (without blocking the server, for at most {PUBLISH_ACK_TIMEOUT_SEC:g} s) until reliable subscribers acknowledged the message and reports "acknowledged": true means "no reliable subscriber is still missing the message", not "somebody received it", and false adds a "warning" while status stays "published".""",
             inputSchema={
                 "type": "object",
                 "properties": {

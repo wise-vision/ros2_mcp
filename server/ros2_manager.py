@@ -43,6 +43,8 @@ from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
 from .timed_publish import (
+    PUBLISH_ACK_TIMEOUT_SEC,
+    wait_until_acknowledged,
     STOPPED_BY_NEWER_PUBLISH,
     TimedPublishRegistry,
     run_registered_timed_publish,
@@ -103,6 +105,26 @@ def _is_container_environment() -> bool:
         with open("/proc/1/cgroup", "rt", encoding="utf-8", errors="ignore") as f:
             cgroup = f.read()
         return any(token in cgroup for token in ("docker", "containerd", "kubepods", "podman", "libpod"))
+    except Exception:
+        return False
+
+
+async def _wait_for_acknowledgment(pub) -> bool:
+    """Whether every matched reliable subscription acknowledged what ``pub``
+    published within ``PUBLISH_ACK_TIMEOUT_SEC``, checked without blocking the
+    event loop. With no subscriber, or only best-effort ones, this is true at
+    once. A check that raises counts as not acknowledged: the message is
+    already out, so it must not turn into an error."""
+
+    def acknowledged() -> bool:
+        # Imported here, not at module level: the host tests in scripts/tests
+        # load this module with a fixed list of stubbed rclpy submodules.
+        from rclpy.duration import Duration as RclpyDuration
+
+        return bool(pub.wait_for_all_acked(RclpyDuration(seconds=0)))
+
+    try:
+        return await wait_until_acknowledged(acknowledged, PUBLISH_ACK_TIMEOUT_SEC)
     except Exception:
         return False
 
@@ -1302,7 +1324,23 @@ class _MCPStreamSession:
                 # topic.
                 self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
                 pub.publish(msg_instance)
-                return {"status": "published", "data": data}
+
+                # Only now, after the publish, keep the publisher alive until
+                # the reliable subscribers acknowledged the message: a
+                # publisher destroyed right after publish() could lose a
+                # sample its subscriber had dropped (a "stop" was lost in 2 of
+                # 40 fresh starts). A zero timeout checks without waiting
+                # (measured: 0.1 ms with an unacknowledged sample), so the
+                # event loop is free between checks. Cancelling the request
+                # ends the wait; the finally below destroys the publisher.
+                acknowledged = await _wait_for_acknowledgment(pub)
+                result = {"status": "published", "data": data, "acknowledged": acknowledged}
+                if not acknowledged:
+                    result["warning"] = (
+                        "The message was published, but not every reliable subscriber "
+                        f"acknowledged it within {PUBLISH_ACK_TIMEOUT_SEC:g} s."
+                    )
+                return result
 
         except Exception as e:
             return {"error": "Failed to publish message due to an internal error."}
