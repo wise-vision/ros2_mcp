@@ -46,9 +46,9 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   image), so every distro builds and picks up current base-image updates.
 - **Image builds and `apt-get install` steps in CI survive an apt mirror that is mid-sync.** An Ubuntu mirror
   can serve an index that names packages it does not serve yet (`404  Not Found`, `File has unexpected size`,
-  `Hash Sum mismatch`) for 5 to 20 minutes, which failed `Build + smoke` four times in one day. The new
-  `scripts/retry_on_mirror_sync.sh` re-runs the build (or the install) up to 3 times, waiting 5 and then
-  10 minutes, and only when the output of that attempt shows one of those apt lines. Any other failure still
+  `Hash Sum mismatch`) for 5 to 21 minutes, which failed `Build + smoke` four times in one day. The new
+  `scripts/retry_on_mirror_sync.sh` runs the build (or the install) up to 4 times, waiting 5, 10 and 10 minutes
+  between attempts, and retries only when the output of that attempt shows one of those apt lines. Any other failure still
   fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
 
 ### Fixed

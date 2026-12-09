@@ -21,10 +21,12 @@
 #   * Exit 0 of the command: exit 0 at once.
 #   * Non-zero exit: retry ONLY when the output of that attempt contains an anchored apt mirror
 #     line (see SIGNATURES). Any other failure exits at once with the command's exit code, so a
-#     real build error never waits 15 minutes.
-#   * At most RETRY_MIRROR_ATTEMPTS attempts (default 3), waiting RETRY_MIRROR_WAIT_1 seconds
+#     real build error never waits (the waits below add up to 25 minutes).
+#   * At most RETRY_MIRROR_ATTEMPTS attempts (default 4), waiting RETRY_MIRROR_WAIT_1 seconds
 #     (default 300) before attempt 2 and RETRY_MIRROR_WAIT_2 (default 600) before attempt 3 and
-#     later ones. After the last attempt the exit code is that attempt's exit code.
+#     every later one. The last attempt therefore starts about 25 minutes of waiting after the
+#     first failure: the mirror window seen in CI was 5 to 21 minutes. After the last attempt the
+#     exit code is that attempt's exit code.
 #   * Settings that are not non-negative integers (attempts: not >= 1) are refused with exit 2
 #     before the command runs. No command is exit 2 too.
 #   * SIGTERM/SIGINT end the script promptly, also during a wait: the command is stopped, the
@@ -46,7 +48,7 @@ if [ "$#" -lt 1 ]; then
   die "usage: retry_on_mirror_sync.sh <command> [args...]"
 fi
 
-attempts=${RETRY_MIRROR_ATTEMPTS-3}
+attempts=${RETRY_MIRROR_ATTEMPTS-4}
 wait_first=${RETRY_MIRROR_WAIT_1-300}
 wait_second=${RETRY_MIRROR_WAIT_2-600}
 for setting in RETRY_MIRROR_ATTEMPTS:"$attempts" RETRY_MIRROR_WAIT_1:"$wait_first" RETRY_MIRROR_WAIT_2:"$wait_second"; do

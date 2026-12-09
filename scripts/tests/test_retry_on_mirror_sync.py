@@ -12,8 +12,16 @@
 Pure Python + bash: no Docker, no network, waits set to 0 (except where a test stubs `sleep` or
 needs a real wait to interrupt). The mirror lines below are copied byte for byte from the CI logs
 of 2026-12-09 (PRs #82 and #83).
+
+Process hygiene: every wrapper run starts in a session of its own (`start_new_session`), and what a
+test looks at or kills is "the members of THAT session" (read from /proc), never a command line
+searched for host-wide. The wrapper puts the command and the wait's `sleep` in process groups of
+their own, but they stay in the wrapper's session, so killing the session in `finally` reaches the
+wrapper's group, the command's group and anything they started, whether the test passed or failed.
+A stray `sleep` of another run, or of another suite running at the same time, is never seen.
 """
 
+import contextlib
 import os
 import pathlib
 import signal
@@ -44,6 +52,61 @@ SYNC_ONLY = "  Mirror sync in progress? [IP: 91.189.91.82 80]"
 HASH = (
     "E: Failed to fetch http://archive.ubuntu.com/ubuntu/dists/jammy-updates/InRelease  Hash Sum mismatch"
 )
+
+def _session_members(sid):
+    """Pids of the live (not zombie) processes whose session id is `sid`."""
+    found = []
+    for entry in pathlib.Path("/proc").iterdir():
+        if not entry.name.isdigit():
+            continue
+        try:
+            stat_line = (entry / "stat").read_text()
+        except OSError:
+            continue
+        state, _ppid, _pgrp, session = stat_line.rsplit(")", 1)[1].split()[:4]
+        if int(session) == sid and state != "Z":
+            found.append(int(entry.name))
+    return found
+
+
+def _argv(pid):
+    try:
+        return (pathlib.Path("/proc") / str(pid) / "cmdline").read_bytes().split(b"\0")
+    except OSError:
+        return []
+
+
+def _kill_session(sid):
+    """SIGKILL everything left in the session (wrapper group, command group, their children)."""
+    for _ in range(50):
+        members = _session_members(sid)
+        if not members:
+            return
+        for pid in members:
+            with contextlib.suppress(ProcessLookupError):
+                os.kill(pid, signal.SIGKILL)
+        time.sleep(0.02)
+
+
+@contextlib.contextmanager
+def started(argv, env, **popen_kwargs):
+    """Popen in a session of its own; on the way out, whatever the test did, the session is killed."""
+    p = subprocess.Popen(argv, env=env, start_new_session=True, text=True, **popen_kwargs)
+    try:
+        yield p
+    finally:
+        _kill_session(p.pid)
+        with contextlib.suppress(Exception):
+            p.communicate(timeout=5)
+
+
+def run(argv, env, timeout=30, merge_stderr=False):
+    """subprocess.run, but in a session of its own that is killed afterwards, also on a timeout."""
+    stderr = subprocess.STDOUT if merge_stderr else subprocess.PIPE
+    with started(argv, env, stdout=subprocess.PIPE, stderr=stderr) as p:
+        out, err = p.communicate(timeout=timeout)
+        return subprocess.CompletedProcess(argv, p.returncode, out, err)
+
 
 FAKE = r"""#!/usr/bin/env bash
 # Fake command. Run N prints run N's files from $PLAN (the last run's files are reused afterwards).
@@ -89,13 +152,7 @@ class Plan:
         return env
 
     def call(self, *args, timeout=30, **env):
-        return subprocess.run(
-            ["bash", str(SCRIPT), str(self.fake), *args],
-            env=self.env(**env),
-            capture_output=True,
-            text=True,
-            timeout=timeout,
-        )
+        return run(["bash", str(SCRIPT), str(self.fake), *args], self.env(**env), timeout=timeout)
 
 
 @pytest.fixture
@@ -128,15 +185,17 @@ def test_mirror_failure_twice_then_success_runs_three_times(plan):
     assert (plan.dir / "calls").read_text().splitlines() == ["--flag value with space"] * 3
     waits = wait_lines(r)
     assert len(waits) == 2
-    assert "attempt 1/3 failed" in waits[0] and CUPS in waits[0]
-    assert "attempt 2/3 failed" in waits[1] and DBUS in waits[1]
+    assert "attempt 1/4 failed" in waits[0] and CUPS in waits[0]
+    assert "attempt 2/4 failed" in waits[1] and DBUS in waits[1]
 
 
-def test_mirror_failure_every_time_stops_after_three_runs_with_the_last_exit_code(plan):
-    plan.run(err=CUPS + "\n", rc=100).run(err=CUPS + "\n", rc=101).run(err=CUPS + "\n", rc=102)
+def test_mirror_failure_every_time_stops_after_four_runs_with_the_last_exit_code(plan):
+    for rc in (100, 101, 102, 103):
+        plan.run(err=CUPS + "\n", rc=rc)
     r = plan.call()
-    assert (r.returncode, plan.runs) == (102, 3)
-    assert len(wait_lines(r)) == 2
+    assert (r.returncode, plan.runs) == (103, 4)
+    assert len(wait_lines(r)) == 3
+    assert "giving up" in r.stderr
 
 
 def test_a_non_mirror_failure_exits_at_once_with_its_own_code(plan):
@@ -205,13 +264,11 @@ def test_output_passes_through_unchanged_and_in_order(tmp_path):
     )
     cmd.chmod(0o755)
     env = dict(os.environ, TMPDIR=str(tmp_path))
-    r = subprocess.run(["bash", str(SCRIPT), str(cmd)], env=env, capture_output=True, text=True, timeout=30)
+    r = run(["bash", str(SCRIPT), str(cmd)], env)
     assert r.returncode == 0
     assert r.stdout == "out 1\nout 2\nout 3\nno newline at the end"
     assert r.stderr == "err 1\nerr 2\nerr 3\n"
-    merged = subprocess.run(
-        ["bash", str(SCRIPT), str(cmd)], env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=30
-    )
+    merged = run(["bash", str(SCRIPT), str(cmd)], env, merge_stderr=True)
     assert merged.stdout == "out 1\nerr 1\nout 2\nerr 2\nout 3\nerr 3\nno newline at the end"
 
 
@@ -219,16 +276,11 @@ def test_output_is_live_not_held_back_until_the_command_ends(tmp_path):
     cmd = tmp_path / "slow"
     cmd.write_text("#!/usr/bin/env bash\necho first\nsleep 3\necho last\n")
     cmd.chmod(0o755)
-    p = subprocess.Popen(
-        ["bash", str(SCRIPT), str(cmd)],
-        env=dict(os.environ, TMPDIR=str(tmp_path)),
-        stdout=subprocess.PIPE,
-        text=True,
-    )
-    t0 = time.monotonic()
-    assert p.stdout.readline() == "first\n"
-    assert time.monotonic() - t0 < 2.0
-    p.communicate(timeout=30)
+    with started(["bash", str(SCRIPT), str(cmd)], dict(os.environ, TMPDIR=str(tmp_path)), stdout=subprocess.PIPE) as p:
+        t0 = time.monotonic()
+        assert p.stdout.readline() == "first\n"
+        assert time.monotonic() - t0 < 2.0
+        p.communicate(timeout=30)
 
 
 def test_the_commands_arguments_and_exit_code_reach_through(plan):
@@ -239,13 +291,7 @@ def test_the_commands_arguments_and_exit_code_reach_through(plan):
 
 
 def test_a_missing_command_exits_127_without_retrying(tmp_path):
-    r = subprocess.run(
-        ["bash", str(SCRIPT), str(tmp_path / "no-such-command")],
-        env=dict(os.environ, TMPDIR=str(tmp_path)),
-        capture_output=True,
-        text=True,
-        timeout=30,
-    )
+    r = run(["bash", str(SCRIPT), str(tmp_path / "no-such-command")], dict(os.environ, TMPDIR=str(tmp_path)))
     assert r.returncode == 127
     assert "waiting" not in r.stderr
 
@@ -273,7 +319,7 @@ def test_invalid_settings_are_refused_with_exit_2_before_anything_runs(plan, env
 
 
 def test_no_command_is_a_usage_error(plan):
-    r = subprocess.run(["bash", str(SCRIPT)], env=plan.env(), capture_output=True, text=True, timeout=30)
+    r = run(["bash", str(SCRIPT)], plan.env())
     assert r.returncode == 2 and "usage" in r.stderr.lower()
 
 
@@ -286,7 +332,7 @@ def test_attempts_can_be_overridden(plan):
     assert (r.returncode, plan.runs) == (100, 3)  # 1 from before + 2 now
 
 
-def test_default_waits_are_300_then_600_seconds(plan, tmp_path):
+def test_default_is_four_attempts_with_waits_of_300_600_600_seconds(plan, tmp_path):
     bindir = tmp_path / "bin"
     bindir.mkdir()
     (bindir / "sleep").write_text('#!/usr/bin/env bash\necho "$*" >> "$SLEEP_LOG"\n')
@@ -294,33 +340,19 @@ def test_default_waits_are_300_then_600_seconds(plan, tmp_path):
     plan.run(err=CUPS + "\n", rc=100)
     env = plan.env(PATH=f"{bindir}:{os.environ['PATH']}", SLEEP_LOG=str(tmp_path / "sleep.log"))
     del env["RETRY_MIRROR_WAIT_1"], env["RETRY_MIRROR_WAIT_2"]
-    r = subprocess.run(["bash", str(SCRIPT), str(plan.fake)], env=env, capture_output=True, text=True, timeout=30)
-    assert (r.returncode, plan.runs) == (100, 3)
-    assert (tmp_path / "sleep.log").read_text().split() == ["300", "600"]
+    r = run(["bash", str(SCRIPT), str(plan.fake)], env)
+    assert (r.returncode, plan.runs) == (100, 4)
+    assert (tmp_path / "sleep.log").read_text().split() == ["300", "600", "600"]
     waits = wait_lines(r)
-    assert "waiting 300 s before attempt 2/3" in waits[0]
-    assert "waiting 600 s before attempt 3/3" in waits[1]
+    assert len(waits) == 3
+    assert "waiting 300 s before attempt 2/4" in waits[0]
+    assert "waiting 600 s before attempt 3/4" in waits[1]
+    assert "waiting 600 s before attempt 4/4" in waits[2]
 
 
-def _alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    return True
-
-
-def _pids_with_cmdline(*needle):
-    found = []
-    for p in pathlib.Path("/proc").iterdir():
-        if p.name.isdigit():
-            try:
-                argv = p.joinpath("cmdline").read_bytes().split(b"\0")
-            except OSError:
-                continue
-            if all(n.encode() in argv for n in needle):
-                found.append(int(p.name))
-    return found
+def _sleepers(sid, seconds):
+    """Members of session `sid` that are a `sleep <seconds>` (this run's, never another run's)."""
+    return [pid for pid in _session_members(sid) if _argv(pid)[:2] == [b"sleep", str(seconds).encode()]]
 
 
 def _wait_for(predicate, timeout=10):
@@ -335,57 +367,48 @@ def _wait_for(predicate, timeout=10):
 @pytest.mark.parametrize("sig", [signal.SIGTERM, signal.SIGINT])
 def test_a_signal_during_a_wait_ends_it_promptly_and_leaves_nothing_behind(plan, sig):
     plan.run(err=CUPS + "\n", rc=100)
-    p = subprocess.Popen(
+    # SIGINT is sent to the wrapper's pid; the session keeps it away from pytest
+    with started(
         ["bash", str(SCRIPT), str(plan.fake)],
-        env=plan.env(RETRY_MIRROR_WAIT_1="4242"),
+        plan.env(RETRY_MIRROR_WAIT_1="4242"),
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,  # keeps SIGINT away from pytest; the script gets it by pid
-    )
-    try:
-        assert _wait_for(lambda: _pids_with_cmdline("sleep", "4242")), "the wait never started"
+    ) as p:
+        assert _wait_for(lambda: _sleepers(p.pid, 4242)), "the wait never started"
         t0 = time.monotonic()
         os.kill(p.pid, sig)
         rc = p.wait(timeout=5)
         assert time.monotonic() - t0 < 2.0
         assert rc == 128 + sig
-        assert _wait_for(lambda: not _pids_with_cmdline("sleep", "4242"), timeout=2), "the wait's sleep is still running"
+        assert _wait_for(lambda: _session_members(p.pid) == [], timeout=2), "left behind: " + repr(
+            [_argv(pid) for pid in _session_members(p.pid)]
+        )
         assert list(plan.tmp.iterdir()) == []
         assert plan.runs == 1
-    finally:
-        if p.poll() is None:
-            p.kill()
-        p.communicate()
 
 
 def test_a_signal_while_the_command_runs_stops_the_command_too(tmp_path):
     cmd = tmp_path / "long"
-    cmd.write_text(f'#!/usr/bin/env bash\necho $$ > "{tmp_path}/pid"\nsleep 5151 &\nwait\n')
+    cmd.write_text(
+        f'#!/usr/bin/env bash\necho $$ > "{tmp_path}/pid"\nsleep 5151 &\necho $! > "{tmp_path}/sleep-pid"\nwait\n'
+    )
     cmd.chmod(0o755)
     tmp = tmp_path / "tmp"
     tmp.mkdir()
-    p = subprocess.Popen(
-        ["bash", str(SCRIPT), str(cmd)],
-        env=dict(os.environ, TMPDIR=str(tmp)),
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-        start_new_session=True,
-    )
-    try:
-        assert _wait_for(lambda: _pids_with_cmdline("sleep", "5151"))
-        child = int((tmp_path / "pid").read_text())
+    with started(
+        ["bash", str(SCRIPT), str(cmd)], dict(os.environ, TMPDIR=str(tmp)), stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as p:
+        assert _wait_for(lambda: _sleepers(p.pid, 5151))
+        command, sleeper = (int((tmp_path / name).read_text()) for name in ("pid", "sleep-pid"))
+        assert {command, sleeper} <= set(_session_members(p.pid))  # both are alive and are ours
         t0 = time.monotonic()
         p.send_signal(signal.SIGTERM)
         assert p.wait(timeout=5) == 143
         assert time.monotonic() - t0 < 2.0
-        assert _wait_for(lambda: not _alive(child) and not _pids_with_cmdline("sleep", "5151"), timeout=3)
+        assert _wait_for(lambda: _session_members(p.pid) == [], timeout=3), "left behind: " + repr(
+            [_argv(pid) for pid in _session_members(p.pid)]
+        )
         assert list(tmp.iterdir()) == []
-    finally:
-        if p.poll() is None:
-            p.kill()
-        p.communicate()
 
 
 @pytest.mark.parametrize("rc,line", [(0, ""), (5, "plain failure"), (100, CUPS)])
