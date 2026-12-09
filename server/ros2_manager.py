@@ -35,7 +35,6 @@ from rclpy.task import Future
 from builtin_interfaces.msg import Time, Duration
 from std_msgs.msg import Header
 from sensor_msgs.msg import Image, CompressedImage
-from rclpy.duration import Duration as RclpyDuration
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSPresetProfiles
@@ -118,6 +117,10 @@ async def _wait_for_acknowledgment(pub) -> bool:
     already out, so it must not turn into an error."""
 
     def acknowledged() -> bool:
+        # Imported here, not at module level: the host tests in scripts/tests
+        # load this module with a fixed list of stubbed rclpy submodules.
+        from rclpy.duration import Duration as RclpyDuration
+
         return bool(pub.wait_for_all_acked(RclpyDuration(seconds=0)))
 
     try:
