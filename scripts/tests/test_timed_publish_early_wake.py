@@ -330,6 +330,47 @@ def test_nothing_can_run_between_the_stop_check_and_the_publish():
     asyncio.run(scenario())
 
 
+def test_nothing_can_run_between_a_wake_and_the_publish_it_leads_to():
+    """The same guarantee from the other side: a stopper is scheduled with
+    ``call_soon`` from inside the sleep, just before the wake that makes the
+    next publish due. The loop task runs on from the wake to the publish
+    without yielding, so the stopper only gets to run after that publish; an
+    ``await`` anywhere between the stop-flag check and ``publish()`` would let
+    it run first and the loop would publish after the stop message."""
+
+    async def scenario():
+        loop = asyncio.get_running_loop()
+        signal = tp.StopSignal()
+        records = []
+        now = [0.0]
+        sleeps = [0]
+
+        def stopper():
+            signal.stop("test")
+            records.append("STOP")  # no await between the stop and this publish
+
+        async def sleep(seconds):
+            await asyncio.sleep(0)  # a real wait yields to the loop
+            now[0] += seconds
+            sleeps[0] += 1
+            if sleeps[0] == 3:
+                loop.call_soon(stopper)
+
+        outcome = await tp.run_timed_publish_loop(
+            lambda: records.append("move"),
+            frequency=10.0,
+            duration=60.0,
+            clock=lambda: now[0],
+            sleep=sleep,
+            stop_signal=signal,
+        )
+        assert outcome["stopped_by"] == "test"
+        assert records[-1] == "STOP", records
+        assert records.count("STOP") == 1, records
+
+    asyncio.run(scenario())
+
+
 def test_cancelled_error_still_propagates_from_an_early_sleep():
     async def sleep(_seconds):
         raise asyncio.CancelledError
