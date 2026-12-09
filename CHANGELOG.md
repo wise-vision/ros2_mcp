@@ -2,6 +2,92 @@
 
 All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 
+## Unreleased
+
+### Added
+- **ROS 2 Lyrical Luth** (LTS, Ubuntu 26.04, Python 3.14) is supported: CI tests, Docker images.
+- **ROS 2 Rolling** is tested and published as `:rolling`, best-effort: its CI never blocks a release.
+- **Release-based Docker tags** (scheme in the README, logic in `scripts/plan_images.py`):
+  - `:<distro>` is the latest release, rebuilt weekly for base-image security updates;
+  - `:<distro>-<YYMM>` is immutable (the workflow refuses to overwrite it);
+  - `:<distro>-main` is the unreleased main branch;
+  - `:latest` is the newest LTS.
+  Every tag is multi-arch with `-amd64`/`-arm64` variants. `workflow_dispatch` with `release` backfills a release.
+- **Publish path hardened** (`scripts/publish.sh`, shared by the workflow and a local-registry rehearsal):
+  - every pushed image is the exact image that passed the smoke test (built once, then pushed);
+  - publish jobs never run for pull requests;
+  - release and weekly-refresh runs are serialized, so `:<distro>` can't move back to an older release;
+  - backfilling an older release never moves the floating tags;
+  - immutability covers the `-amd64`/`-arm64` variants and fails closed when the registry can't answer;
+  - a multi-arch tag is only assembled from variants built by the same run;
+  - arm64 builds natively on GitHub's arm64 runners (free for public repositories) and gets the full
+    end-to-end smoke test, on pull requests too, instead of an emulated build with a type-support check;
+  - one failed distro no longer blocks the other distros' multi-arch tags;
+  - release tags must be on `main`, and the release commit's `server.json` image tag is checked too;
+  - a new release without `.github/distros.json` is refused instead of silently treated as legacy;
+  - third-party actions are pinned to commit SHAs;
+  - every job has a timeout and read-only token permissions.
+- **Smoke test exercises what users run**: the image `CMD` and the smoke client both start the server
+  through `scripts/run_server.sh`. The client checks the server's own read-only allowlist and its release
+  version. It uses a topic and payload unique to the run, so another publisher on the network can't make
+  it pass.
+- CI pins `uv` to the image's version (0.9.27) and asserts numpy comes from the locked venv.
+- **Same-month releases**: `YYMM.N` (e.g. `2610.1`) is a release tag too, ordered numerically. The Docker workflow
+  refuses to publish a release whose `server.json` doesn't carry that version.
+- **End-to-end smoke test** (`scripts/smoke_e2e.sh`): a real publisher plus the server over stdio, for Fast DDS,
+  Cyclone DDS and Zenoh. Runs on every PR and gates every image push.
+- `.github/distros.json` is the one list of shipped distros. CI matrices read it, and a test keeps the README
+  support grid in sync with it.
+
+### Changed
+- `:<distro>` now follows the latest release instead of `main` (use `:<distro>-main` for unreleased code).
+  `server.json` points at the immutable `:jazzy-<version>` image.
+- Images build from the official `ros:<distro>-ros-base` and compile `wisevision_msgs` themselves (no prebuilt base
+  image), so every distro builds and picks up current base-image updates.
+- **Image builds and `apt-get install` steps in CI survive an apt mirror that is mid-sync.** An Ubuntu mirror
+  can serve an index that names packages it does not serve yet (`404  Not Found`, `File has unexpected size`,
+  `Hash Sum mismatch`) for 5 to 21 minutes, which failed `Build + smoke` four times in one day. The new
+  `scripts/retry_on_mirror_sync.sh` runs the build (or the install) up to 4 times, waiting 5, 10 and 10 minutes
+  between attempts, and retries only when the output of that attempt shows one of those apt lines. Any other failure still
+  fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
+
+### Fixed
+- `ros2_topic_publish` no longer creates a ROS node for every publish (a stop message included). It created
+  and destroyed a temporary node only to read the QoS of the topic's subscribers, blocking the event loop while
+  it did. It now asks the server's own node, with the same answer (400 of 400 comparisons). Measured on a loaded
+  development host (Jazzy, Fast DDS, subscriber in another process, 200 repeats, two runs): the temporary node took
+  12.2 ms at best, 24.6 to 30.6 ms median and 58.4 ms at worst; the server's own node took 0.2 ms at best,
+  0.3 to 0.4 ms median and 1.3 ms at worst.
+- The locked-environment check (`scripts/check_locked_env.py`) no longer fails every ROS 2 Rolling job. It reported
+  `colorama`, which `uv.lock` lists only for Windows and which Rolling's base image ships as `python3-colorama`. A
+  locked package that resolves from outside the venv is now reported only when this environment needs it: a
+  distribution in the venv requires it (markers and asked-for extras applied), or the venv has its own copy and
+  another copy shadows it. The check needs `packaging` (present in the ROS images) and fails with exit code 2
+  when it cannot import it, instead of skipping.
+- Same-host robots: topics were discovered but no messages arrived (Fast DDS shared memory can't cross the
+  container's IPC namespace). Images now set `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. `RMW_FASTRTPS_USE_SHM` had no effect
+  and is removed.
+- A timed `ros2_topic_publish` (`frequency` + `duration`) no longer blocks the server: other tool calls are
+  served while it runs (#77).
+  - A newer publish on the same topic, or `cancel_active_publish`, stops it, and the stop message is the last
+    one on the topic. This works under any name of the topic (relative or absolute, with a namespace or remap).
+  - The stopped call now gets a normal answer with `status: "stopped"` and `stopped_by` (`newer_publish` or
+    `cancel_active_publish`) instead of no answer at all.
+  - `duration` is capped at 300 seconds and `frequency` at 1000 Hz, for `ros2_topic_publish` and
+    `ros2_publish_multiple_topics`.
+- A timed publish (`frequency` + `duration`) could publish far faster than asked, for example 80 messages instead of 30
+  for 100 Hz over 0.3 s, when the server ran on the uvloop event loop (used automatically when uvloop is installed;
+  its timers can wake up to 1 ms early). The burst is gone. Whatever the event loop does, a timed publish sends at most
+  `floor(duration x frequency) + 1` messages, and two messages are never closer than one interval minus a tolerance of
+  at most 1 ms (and at most half an interval, so 0.5 ms at the 1000 Hz cap). A late wake is never made up for with a
+  burst, so a loaded server can publish slower than asked, never faster.
+- A single `ros2_topic_publish` could be lost although the tool answered `published`: its publisher was removed
+  right after publishing, before reliable subscribers had acknowledged the message (a "stop" sent as the first
+  publish after a fresh server start was lost in 2 of 40 starts). It now waits, without blocking the server and
+  for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
+  The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
+  acknowledged in time (the status stays `published`).
+
 ## 2610 (2026-09-29)
 
 ### Added
