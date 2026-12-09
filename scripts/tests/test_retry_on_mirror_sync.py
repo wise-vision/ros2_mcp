@@ -90,8 +90,21 @@ def _kill_session(sid):
 
 @contextlib.contextmanager
 def started(argv, env, **popen_kwargs):
-    """Popen in a session of its own; on the way out, whatever the test did, the session is killed."""
-    p = subprocess.Popen(argv, env=env, start_new_session=True, text=True, **popen_kwargs)
+    """Popen in a session of its own; on the way out, whatever the test did, the session is killed.
+
+    SIGINT is set back to its default in the child. A test suite started in the background by a
+    non-interactive shell (`pytest ... &`) inherits SIGINT as ignored, and a shell script cannot trap a
+    signal that was ignored when it started: the SIGINT test would then fail for a reason that is not
+    the wrapper's.
+    """
+    p = subprocess.Popen(
+        argv,
+        env=env,
+        start_new_session=True,
+        text=True,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+        **popen_kwargs,
+    )
     try:
         yield p
     finally:
