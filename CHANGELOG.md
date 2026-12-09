@@ -46,6 +46,12 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   image), so every distro builds and picks up current base-image updates.
 
 ### Fixed
+- `ros2_topic_publish` no longer creates a ROS node for every publish (a stop message included). It created
+  and destroyed a temporary node only to read the QoS of the topic's subscribers, blocking the event loop while
+  it did. It now asks the server's own node, with the same answer (400 of 400 comparisons). Measured on a loaded
+  development host (Jazzy, Fast DDS, subscriber in another process, 200 repeats, two runs): the temporary node took
+  12.2 ms at best, 24.6 to 30.6 ms median and 58.4 ms at worst; the server's own node took 0.2 ms at best,
+  0.3 to 0.4 ms median and 1.3 ms at worst.
 - Same-host robots: topics were discovered but no messages arrived (Fast DDS shared memory can't cross the
   container's IPC namespace). Images now set `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. `RMW_FASTRTPS_USE_SHM` had no effect
   and is removed.
