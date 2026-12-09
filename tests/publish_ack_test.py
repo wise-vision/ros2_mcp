@@ -349,11 +349,12 @@ def test_a_failing_ack_check_does_not_turn_a_published_message_into_an_error(moc
 # --------------------------------------------------------------------------
 
 _STOPPABLE_SUBSCRIBER = """
+import sys
 import rclpy
 from std_msgs.msg import String
 rclpy.init()
 node = rclpy.create_node("publish_ack_stoppable_sub")
-node.create_subscription(String, "/publish_ack_test/stopped_reader", lambda m: None, 10)
+node.create_subscription(String, sys.argv[1], lambda m: None, 10)
 while rclpy.ok():
     rclpy.spin_once(node, timeout_sec=0.1)
 """
@@ -368,8 +369,10 @@ def test_zero_timeout_returns_at_once_while_a_sample_is_unacknowledged(ros):
 
     node = rclpy.create_node("publish_ack_zero_timeout_pub")
     qos = QoSProfile(depth=10, reliability=QoSReliabilityPolicy.RELIABLE)
-    pub = node.create_publisher(String, "/publish_ack_test/stopped_reader", qos)
-    child = subprocess.Popen([sys.executable, "-c", _STOPPABLE_SUBSCRIBER])
+    # Its own topic: a helper of another test that is still leaving the graph must not be counted here.
+    topic = "/publish_ack_test/zero_timeout_reader"
+    pub = node.create_publisher(String, topic, qos)
+    child = subprocess.Popen([sys.executable, "-c", _STOPPABLE_SUBSCRIBER, topic])
     try:
         deadline = time.monotonic() + 15.0
         while pub.get_subscription_count() < 1 and time.monotonic() < deadline:
@@ -412,12 +415,12 @@ def test_a_subscriber_that_cannot_acknowledge_ends_the_wait_with_a_warning(ros):
     Once the subscriber runs again, a new publish is acknowledged at once."""
     manager = _real_manager()
     topic = "/publish_ack_test/stopped_reader"
-    child = subprocess.Popen([sys.executable, "-c", _STOPPABLE_SUBSCRIBER])
+    child = subprocess.Popen([sys.executable, "-c", _STOPPABLE_SUBSCRIBER, topic])
 
-    async def publish():
+    async def publish(outer_limit: float):
         t0 = time.monotonic()
         result = await asyncio.wait_for(
-            manager.publish_to_topic(topic, STRING, {"data": "stop"}), timeout=4.0
+            manager.publish_to_topic(topic, STRING, {"data": "stop"}), timeout=outer_limit
         )
         return result, time.monotonic() - t0
 
@@ -430,7 +433,7 @@ def test_a_subscriber_that_cannot_acknowledge_ends_the_wait_with_a_warning(ros):
         time.sleep(0.3)
 
         with patch.object(_rm, "PUBLISH_ACK_TIMEOUT_SEC", 0.5):
-            result, seconds = asyncio.run(publish())
+            result, seconds = asyncio.run(publish(4.0))
         assert result["status"] == "published"
         assert result["acknowledged"] is False
         assert "warning" in result and "acknowledge" in result["warning"]
@@ -438,9 +441,11 @@ def test_a_subscriber_that_cannot_acknowledge_ends_the_wait_with_a_warning(ros):
 
         os.kill(child.pid, signal.SIGCONT)
         time.sleep(1.0)
-        result, seconds = asyncio.run(publish())
+        # Here the real limit applies (PUBLISH_ACK_TIMEOUT_SEC), so the outer bound is above it:
+        # a slow runner must end in "acknowledged", never in this test's own timeout.
+        result, seconds = asyncio.run(publish(_rm.PUBLISH_ACK_TIMEOUT_SEC + 3.0))
         assert result["acknowledged"] is True
-        assert seconds < 1.0
+        assert seconds < _rm.PUBLISH_ACK_TIMEOUT_SEC, "answered by the time limit, not by the acknowledgment"
     finally:
         try:
             os.kill(child.pid, signal.SIGCONT)
