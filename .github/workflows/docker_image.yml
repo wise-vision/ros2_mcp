@@ -115,7 +115,8 @@ jobs:
       - name: Docker build (${{ matrix.distro }})
         env:
           DISTRO: ${{ matrix.distro }}
-        run: docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO" .
+        # An apt mirror caught mid-sync fails the apt step for 5 to 20 minutes: retry (see the script).
+        run: scripts/retry_on_mirror_sync.sh docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO" .
 
       - name: ROS 2 type support smoke test (${{ matrix.distro }})
         run: scripts/smoke_e2e.sh --type-support-only ros2_mcp
@@ -141,7 +142,8 @@ jobs:
       - name: Docker build (${{ matrix.distro }}, arm64)
         env:
           DISTRO: ${{ matrix.distro }}
-        run: docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO" .
+        # An apt mirror caught mid-sync fails the apt step for 5 to 20 minutes: retry (see the script).
+        run: scripts/retry_on_mirror_sync.sh docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO" .
 
       - name: ROS 2 type support smoke test (${{ matrix.distro }}, arm64)
         run: scripts/smoke_e2e.sh --type-support-only ros2_mcp
@@ -189,7 +191,8 @@ jobs:
           SHA: ${{ needs.plan.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          docker buildx build --pull --platform linux/amd64 --load -t "$LOCAL_IMAGE" \
+          # The script is the one from this workflow's commit (ci/), whatever ref is being built (src/).
+          ci/scripts/retry_on_mirror_sync.sh docker buildx build --pull --platform linux/amd64 --load -t "$LOCAL_IMAGE" \
             --build-arg ROS_DISTRO="$DISTRO" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "io.github.wise-vision.ros2-mcp.run-id=$RUN_ID" src
@@ -257,7 +260,8 @@ jobs:
           SHA: ${{ needs.plan.outputs.sha }}
           RUN_ID: ${{ github.run_id }}
         run: |
-          docker buildx build --pull --platform linux/arm64 --load -t "$LOCAL_IMAGE" \
+          # The script is the one from this workflow's commit (ci/), whatever ref is being built (src/).
+          ci/scripts/retry_on_mirror_sync.sh docker buildx build --pull --platform linux/arm64 --load -t "$LOCAL_IMAGE" \
             --build-arg ROS_DISTRO="$DISTRO" \
             --label "org.opencontainers.image.revision=$SHA" \
             --label "io.github.wise-vision.ros2-mcp.run-id=$RUN_ID" src
