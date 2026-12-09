@@ -34,6 +34,19 @@ Design (documented on the ``ros2_topic_publish`` tool description):
   so a publish interval longer than the remaining duration cannot outlive
   the request (``frequency=0.001, duration=300`` ends after 300 s, not after
   the 1000 s interval).
+- A wait may end early (uvloop timers tick in milliseconds and can fire up to
+  1 ms before they are due). The loop keeps a due time for the next publish
+  and treats a wake that is not yet within the timer tolerance of it as "not
+  yet": it waits again instead of publishing. The due time after a publish at
+  time ``t`` is ``max(start + n * interval, t + interval)``. The ``t +
+  interval`` term means a LATE publish shifts every later one: there is never
+  a catch-up burst, so under repeated lateness the rate is lower than asked
+  (10 Hz with every wake 30 ms late gives about 7.7 Hz). The ``start + n *
+  interval`` term only matters after an early-accepted publish (up to the
+  tolerance before its due time): that publish must not pull the following
+  ones earlier, so the schedule does not creep forward. Net effect: the rate
+  can be lower than asked, never higher. See ``TIMER_GRANULARITY_SEC`` and
+  :func:`run_timed_publish_loop`.
 - ``duration`` is bounded by ``MAX_PUBLISH_DURATION_SEC`` and ``frequency`` by
   ``MAX_PUBLISH_FREQUENCY_HZ``.
 
@@ -46,6 +59,7 @@ the ROS 2 CI containers.
 
 import asyncio
 import math
+import time
 from collections.abc import Awaitable, Callable
 
 # Longest continuous publish a single tool call may run. A robot safety bound:
@@ -54,6 +68,19 @@ MAX_PUBLISH_DURATION_SEC = 300.0
 # Fastest publish rate a single timed call may request. A robot safety bound:
 # a rate far above anything a controller needs only floods the topic.
 MAX_PUBLISH_FREQUENCY_HZ = 1000.0
+
+# Timer granularity of the event loop, in seconds. uvloop (libuv) timers tick in
+# whole milliseconds: a delay under 0.5 ms rounds to "now", and a timer can fire
+# up to one millisecond early. The stock asyncio loop never wakes early, so on
+# it this only costs a publish being allowed up to 1 ms before its due time.
+# The timed loop uses it three ways (see ``run_timed_publish_loop``): a wake
+# within this long before the due time counts as due (at most half an interval),
+# after an early wake no wait is requested shorter than this (a shorter one may
+# not move the clock at all), and an early wake with less than this left of the
+# duration ends the loop.
+TIMER_GRANULARITY_SEC = 0.001
+# Float noise allowed when comparing times on the loop clock (a nanosecond).
+_CLOCK_EPSILON_SEC = 1e-9
 
 # How long a single publish keeps its publisher alive for the acknowledgment of
 # reliable subscribers. 5 s is the value that was measured: with it a "stop"
@@ -204,37 +231,105 @@ async def run_timed_publish_loop(
 
     Returns ``{"published_count", "elapsed_sec", "stopped_by"}``
     (``stopped_by`` is None unless the signal stopped the loop). The first
-    publish is immediate; each wait is ``min(interval, remaining-to-deadline)``
-    and wakes early when the signal is stopped.
+    publish is immediate. After a publish at time ``t`` (the n-th, counting
+    from 1) the next one is due at ``max(start + n * interval, t + interval)``:
+
+    - ``start + n * interval`` keeps the schedule from creeping forward: a
+      publish accepted early (within the timer tolerance below, before its
+      due time) must not pull the following publishes earlier.
+    - ``t + interval`` means a LATE publish shifts everything after it. There
+      is no catch-up: a stall is never followed by a burst of the messages it
+      "missed". So under repeated lateness the rate is LOWER than requested
+      (10 Hz with every wake 30 ms late gives about 7.7 Hz); it is never
+      higher.
+
+    A publish whose due time is at or after the deadline is not made. Each
+    wait is bounded by the time to the next due time and by the remaining
+    duration, and wakes early when the signal is stopped.
+
+    A wait may also return early (see ``TIMER_GRANULARITY_SEC``). That never
+    causes a publish before it is due: a wake counts as due only when it is
+    within ``min(TIMER_GRANULARITY_SEC, interval / 2)`` of the due time: 1 ms
+    up to 500 Hz, where one wait on uvloop always lands inside that window, and
+    half an interval above that, so at the 1000 Hz cap two publishes are still
+    at least 0.5 ms apart (a second wait may be needed there). Any other early
+    wake waits again, with a request of at least ``TIMER_GRANULARITY_SEC`` because a
+    shorter one may not move the loop's clock at all. An early wake within one
+    timer tick of the deadline ends the loop (it may end up to 1 ms before
+    ``duration`` on such a loop, never after it).
+
+    Guaranteed, whatever the event loop's timers do: at most
+    ``floor(duration * frequency) + 1`` publishes, and two publishes are never
+    closer than one interval minus the timer tolerance.
+
+    ``context_ok`` runs between the stop-flag check and ``publish()`` and must
+    be a synchronous query without side effects on the loop's stop signal
+    (the only caller passes ``node.context.ok``); a callback that stopped the
+    signal could be followed by one more publish.
 
     ``clock``/``sleep`` are injection points for the tests (virtual time);
-    they default to the running event loop's clock and the signal's sleep.
+    they default to ``time.monotonic`` and the signal's sleep.
     """
     if stop_signal is None:
         stop_signal = StopSignal()
     if clock is None:
-        clock = asyncio.get_running_loop().time
+        # Not ``loop.time``: uvloop's is cached per loop iteration and only
+        # ticks in whole milliseconds, which would blur the gap between two
+        # publishes by up to a millisecond. Both are the same monotonic clock.
+        clock = time.monotonic
     if sleep is None:
         sleep = stop_signal.sleep
     interval = 1.0 / frequency
+    # A wake this long before the due time still counts as due. Never more than
+    # half an interval, so at the 1000 Hz cap (interval = 1 ms = the timer
+    # granularity) two publishes are still at least 0.5 ms apart.
+    slack = min(TIMER_GRANULARITY_SEC, interval / 2)
     start = clock()
     end = start + duration
     published_count = 0
+    due = start  # when the next publish is due; the first is immediate
+    expected_wake: float | None = None  # when the last sleep was meant to return
     while True:
         # ORDERING GUARANTEE: this check and the publish() below have no
         # ``await`` between them. A caller that stops this loop sets the flag
         # and publishes its own message synchronously, so once the flag is
         # set this loop can never publish again: the stop message is last.
+        # (The wait for the next due time is further down, after this block,
+        # and every wake comes back here to re-check the flag first.)
         if stop_signal.stopped_by is not None:
             break
-        remaining = end - clock()
-        if remaining <= 0:
+        now = clock()
+        woke_early = expected_wake is not None and now < expected_wake - _CLOCK_EPSILON_SEC
+        remaining = end - now
+        if remaining <= _CLOCK_EPSILON_SEC:  # the deadline (float noise below a nanosecond is no time left)
             break
-        if context_ok is not None and not context_ok():
-            break
-        publish()
-        published_count += 1
-        await sleep(min(interval, remaining))
+        if now >= due - slack and due < end - _CLOCK_EPSILON_SEC:
+            if context_ok is not None and not context_ok():
+                break
+            publish()
+            published_count += 1
+            # Next publish is due at start + n * interval, but never sooner
+            # than one interval after this publish. The first term stops an
+            # early-accepted publish from pulling the next ones earlier. The
+            # second term is why a LATE publish shifts all later ones: there
+            # is no catch-up burst, so under repeated lateness the rate drops
+            # below the requested one, and it is never above it.
+            due = max(start + published_count * interval, now + interval)
+            expected_wake = None
+            continue
+        # Not due yet (or no publish left before the deadline): wait. An early
+        # wake comes back to the top and waits again; it never publishes.
+        if due >= end - _CLOCK_EPSILON_SEC:
+            wait = remaining  # the last publish is done: wait out the duration
+        else:
+            wait = due - now
+        if woke_early:
+            if remaining <= TIMER_GRANULARITY_SEC:
+                break  # woken early within one timer tick of the deadline: that is the deadline
+            wait = max(wait, TIMER_GRANULARITY_SEC)  # a shorter wait may not move the clock
+        wait = min(wait, remaining)  # never wait past the deadline
+        expected_wake = now + wait
+        await sleep(wait)
     return {
         "published_count": published_count,
         "elapsed_sec": round(clock() - start, 3),
