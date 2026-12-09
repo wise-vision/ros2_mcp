@@ -49,6 +49,14 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 - Same-host robots: topics were discovered but no messages arrived (Fast DDS shared memory can't cross the
   container's IPC namespace). Images now set `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. `RMW_FASTRTPS_USE_SHM` had no effect
   and is removed.
+- A timed `ros2_topic_publish` (`frequency` + `duration`) no longer blocks the server: other tool calls are
+  served while it runs (#77).
+  - A newer publish on the same topic, or `cancel_active_publish`, stops it, and the stop message is the last
+    one on the topic. This works under any name of the topic (relative or absolute, with a namespace or remap).
+  - The stopped call now gets a normal answer with `status: "stopped"` and `stopped_by` (`newer_publish` or
+    `cancel_active_publish`) instead of no answer at all.
+  - `duration` is capped at 300 seconds and `frequency` at 1000 Hz, for `ros2_topic_publish` and
+    `ros2_publish_multiple_topics`.
 
 ## 2610 (2026-09-29)
 
