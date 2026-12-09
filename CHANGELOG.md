@@ -59,8 +59,10 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
     `ros2_publish_multiple_topics`.
 - A timed publish (`frequency` + `duration`) could publish far faster than asked, for example 80 messages instead of 30
   for 100 Hz over 0.3 s, when the server ran on the uvloop event loop (used automatically when uvloop is installed;
-  its timers can wake up to 1 ms early). Timed publishes now never exceed the requested frequency, whatever the
-  event loop does.
+  its timers can wake up to 1 ms early). The burst is gone. Whatever the event loop does, a timed publish sends at most
+  `floor(duration x frequency) + 1` messages, and two messages are never closer than one interval minus a tolerance of
+  at most 1 ms (and at most half an interval, so 0.5 ms at the 1000 Hz cap). A late wake is never made up for with a
+  burst, so a loaded server can publish slower than asked, never faster.
 
 ## 2610 (2026-09-29)
 

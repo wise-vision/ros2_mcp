@@ -35,12 +35,18 @@ Design (documented on the ``ros2_topic_publish`` tool description):
   the request (``frequency=0.001, duration=300`` ends after 300 s, not after
   the 1000 s interval).
 - A wait may end early (uvloop timers tick in milliseconds and can fire up to
-  1 ms before they are due). The loop therefore publishes on an absolute
-  schedule (the n-th publish is due at ``start + n * interval``, never sooner
-  than one interval after the previous one) and treats a wake before the due
-  time as "not yet": it waits again instead of publishing, so a timed publish
-  is never faster than the requested frequency. See
-  ``TIMER_GRANULARITY_SEC`` and :func:`run_timed_publish_loop`.
+  1 ms before they are due). The loop keeps a due time for the next publish
+  and treats a wake that is not yet within the timer tolerance of it as "not
+  yet": it waits again instead of publishing. The due time after a publish at
+  time ``t`` is ``max(start + n * interval, t + interval)``. The ``t +
+  interval`` term means a LATE publish shifts every later one: there is never
+  a catch-up burst, so under repeated lateness the rate is lower than asked
+  (10 Hz with every wake 30 ms late gives about 7.7 Hz). The ``start + n *
+  interval`` term only matters after an early-accepted publish (up to the
+  tolerance before its due time): that publish must not pull the following
+  ones earlier, so the schedule does not creep forward. Net effect: the rate
+  can be lower than asked, never higher. See ``TIMER_GRANULARITY_SEC`` and
+  :func:`run_timed_publish_loop`.
 - ``duration`` is bounded by ``MAX_PUBLISH_DURATION_SEC`` and ``frequency`` by
   ``MAX_PUBLISH_FREQUENCY_HZ``.
 
@@ -217,12 +223,21 @@ async def run_timed_publish_loop(
 
     Returns ``{"published_count", "elapsed_sec", "stopped_by"}``
     (``stopped_by`` is None unless the signal stopped the loop). The first
-    publish is immediate. Later publishes are due at ``start + n * interval``
-    (and never sooner than one interval after the previous publish, so a late
-    publish is not followed by a catch-up burst); a publish whose due time is
-    at or after the deadline is not made. Each wait is bounded by the time to
-    the next due time and by the remaining duration, and wakes early when the
-    signal is stopped.
+    publish is immediate. After a publish at time ``t`` (the n-th, counting
+    from 1) the next one is due at ``max(start + n * interval, t + interval)``:
+
+    - ``start + n * interval`` keeps the schedule from creeping forward: a
+      publish accepted early (within the timer tolerance below, before its
+      due time) must not pull the following publishes earlier.
+    - ``t + interval`` means a LATE publish shifts everything after it. There
+      is no catch-up: a stall is never followed by a burst of the messages it
+      "missed". So under repeated lateness the rate is LOWER than requested
+      (10 Hz with every wake 30 ms late gives about 7.7 Hz); it is never
+      higher.
+
+    A publish whose due time is at or after the deadline is not made. Each
+    wait is bounded by the time to the next due time and by the remaining
+    duration, and wakes early when the signal is stopped.
 
     A wait may also return early (see ``TIMER_GRANULARITY_SEC``). That never
     causes a publish before it is due: a wake counts as due only when it is
@@ -234,6 +249,15 @@ async def run_timed_publish_loop(
     shorter one may not move the loop's clock at all. An early wake within one
     timer tick of the deadline ends the loop (it may end up to 1 ms before
     ``duration`` on such a loop, never after it).
+
+    Guaranteed, whatever the event loop's timers do: at most
+    ``floor(duration * frequency) + 1`` publishes, and two publishes are never
+    closer than one interval minus the timer tolerance.
+
+    ``context_ok`` runs between the stop-flag check and ``publish()`` and must
+    be a synchronous query without side effects on the loop's stop signal
+    (the only caller passes ``node.context.ok``); a callback that stopped the
+    signal could be followed by one more publish.
 
     ``clock``/``sleep`` are injection points for the tests (virtual time);
     they default to ``time.monotonic`` and the signal's sleep.
@@ -255,7 +279,7 @@ async def run_timed_publish_loop(
     start = clock()
     end = start + duration
     published_count = 0
-    due = start  # when the next publish is aimed at; the first is immediate
+    due = start  # when the next publish is due; the first is immediate
     expected_wake: float | None = None  # when the last sleep was meant to return
     while True:
         # ORDERING GUARANTEE: this check and the publish() below have no
@@ -276,10 +300,12 @@ async def run_timed_publish_loop(
                 break
             publish()
             published_count += 1
-            # Next publish: on the absolute schedule start + n * interval, but
-            # never sooner than one interval after this one. A late publish
-            # does not trigger a catch-up burst, and an early wake is never
-            # taken for a due time.
+            # Next publish is due at start + n * interval, but never sooner
+            # than one interval after this publish. The first term stops an
+            # early-accepted publish from pulling the next ones earlier. The
+            # second term is why a LATE publish shifts all later ones: there
+            # is no catch-up burst, so under repeated lateness the rate drops
+            # below the requested one, and it is never above it.
             due = max(start + published_count * interval, now + interval)
             expected_wake = None
             continue
