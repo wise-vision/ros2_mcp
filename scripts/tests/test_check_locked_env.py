@@ -38,8 +38,8 @@ def test_both_lock_parsers_agree_on_the_real_lock(monkeypatch):
     assert cle.locked_versions(text) == full
 
 
-def _dist(name, version, where):
-    return SimpleNamespace(metadata={"Name": name}, version=version,
+def _dist(name, version, where, requires=None):
+    return SimpleNamespace(metadata={"Name": name}, version=version, requires=requires,
                            locate_file=lambda _p, w=where: pathlib.Path(w))
 
 
@@ -65,7 +65,8 @@ def test_locked_copies_in_the_venv_pass(env):
 
 
 def test_a_system_copy_is_reported_even_at_a_locked_version(env):
-    env(_dist("numpy", "1.26.4", "/usr/lib/python3/dist-packages"))
+    # a venv distribution needs numpy; the distro copy is what imports get
+    env(_dist("app", "1", SITE, ["numpy>=1.26"]), _dist("numpy", "1.26.4", "/usr/lib/python3/dist-packages"))
     (problem,) = cle.check(LOCK, VENV)
     assert "numpy" in problem and "not the venv" in problem
 
@@ -86,3 +87,66 @@ def test_refuses_to_run_outside_a_venv(monkeypatch):
     import sys
     monkeypatch.setattr(sys, "prefix", sys.base_prefix)
     assert cle.main(["x", str(ROOT / "uv.lock")]) == 2
+
+
+# ---------------------------------------------------------------------------
+# rulings the locked contract does not cover
+# ---------------------------------------------------------------------------
+
+SYSTEM = "/usr/lib/python3/dist-packages"
+
+
+def _block_packaging(monkeypatch):
+    import sys
+
+    for mod in [m for m in sys.modules if m == "packaging" or m.startswith("packaging.")]:
+        monkeypatch.delitem(sys.modules, mod)
+    monkeypatch.setitem(sys.modules, "packaging", None)  # `import packaging...` raises ImportError
+
+
+def test_missing_packaging_fails_closed_with_exit_2(monkeypatch, tmp_path, capsys):
+    import sys
+
+    lock = tmp_path / "uv.lock"
+    lock.write_text("")
+    monkeypatch.setattr(sys, "prefix", str(tmp_path))  # pretend to be in a venv
+    monkeypatch.setattr(cle, "check", lambda *a: pytest.fail("the check must not run (or be skipped) without packaging"))
+    _block_packaging(monkeypatch)
+    assert cle.main(["x", str(lock)]) == 2
+    err = capsys.readouterr().err.strip().splitlines()
+    assert len(err) == 1 and "packaging" in err[0]
+
+
+def test_check_itself_raises_without_packaging_instead_of_passing(env, monkeypatch):
+    env(_dist("app", "1", SITE, ["numpy"]), _dist("numpy", "1.26.4", SYSTEM))
+    _block_packaging(monkeypatch)
+    with pytest.raises(ImportError):
+        cle.check(LOCK, VENV)
+
+
+def test_an_unparseable_requirement_is_reported_and_warned_about_without_crashing(env, capsys):
+    env(_dist("app", "1", SITE, ["numpy ((( >=", "pyyaml>=6"]), _dist("numpy", "1.26.4", SYSTEM),
+        _dist("PyYAML", "6.0.3", SYSTEM))
+    problems = cle.check(LOCK, VENV)
+    assert sorted(p.split()[0] for p in problems) == ["numpy", "pyyaml"]  # the parseable sibling is not dropped
+    warnings = [line for line in capsys.readouterr().err.splitlines() if "warning" in line]
+    assert len(warnings) == 1 and "numpy ((( >=" in warnings[0]
+
+
+def test_a_requirer_outside_the_venv_does_not_count(env):
+    env(_dist("ros2cli", "0.40.0", "/opt/ros/rolling/lib/python3.14/site-packages", ["numpy"]),
+        _dist("numpy", "1.26.4", SYSTEM))
+    assert cle.check(LOCK, VENV) == []
+
+
+def test_requires_none_is_a_requirer_with_nothing_to_require(env):
+    env(_dist("app", "1", SITE, None), _dist("numpy", "1.26.4", SYSTEM))
+    assert cle.check(LOCK, VENV) == []
+
+
+def test_an_extra_is_followed_only_through_a_requirement_that_counts(env):
+    # app asks typer[all] only on Windows: the extra is not asked for here, so colorama is not needed
+    env(_dist("app", "1", SITE, ["typer[all]; sys_platform == 'win32'"]),
+        _dist("typer", "0.19.2", SITE, ["colorama; extra == 'all'"]),
+        _dist("colorama", "0.4.6", SYSTEM))
+    assert cle.check({"colorama": {"0.4.6"}, "typer": {"0.19.2"}}, VENV) == []

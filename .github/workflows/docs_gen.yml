@@ -36,12 +36,13 @@ jobs:
 
     - name: Install dependencies
       run: |
-        apt-get update && apt-get install -y \
+        # An apt mirror caught mid-sync fails the install for 5 to 21 minutes: retry, up to 4 attempts over about 25 minutes of waiting (see the script).
+        scripts/retry_on_mirror_sync.sh bash -c 'apt-get update && apt-get install -y \
           python3-pip \
           git \
           ros-jazzy-example-interfaces \
           ros-jazzy-mavros-msgs \
-          ros-jazzy-action-tutorials-interfaces
+          ros-jazzy-action-tutorials-interfaces'
         python3 -m pip install --break-system-packages uv
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
 

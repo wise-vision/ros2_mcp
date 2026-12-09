@@ -70,7 +70,7 @@ RUN set -eu; \
       rolling) KNOWN_MISSING="nav2-msgs" ;; \
       *) KNOWN_MISSING="" ;; \
     esac; \
-    apt-get update; \
+    apt-get -o Acquire::Retries=3 update; \
     pkgs=""; for p in $REQUIRED; do pkgs="$pkgs ros-$ROS_DISTRO-$p"; done; \
     mkdir -p /etc/ros2_mcp; : > /etc/ros2_mcp/skipped-packages; \
     for p in $OPTIONAL; do \
@@ -78,7 +78,7 @@ RUN set -eu; \
       elif echo " $KNOWN_MISSING " | grep -q " $p "; then echo "ros-$ROS_DISTRO-$p" >> /etc/ros2_mcp/skipped-packages; \
       else echo "ros-$ROS_DISTRO-$p is not released for $ROS_DISTRO and not in KNOWN_MISSING" >&2; exit 1; fi; \
     done; \
-    apt-get install -y --no-install-recommends ca-certificates $pkgs; \
+    apt-get -o Acquire::Retries=3 install -y --no-install-recommends ca-certificates $pkgs; \
     rm -rf /var/lib/apt/lists/*; \
     echo "skipped optional packages: $(cat /etc/ros2_mcp/skipped-packages | tr '\n' ' ')"
 
