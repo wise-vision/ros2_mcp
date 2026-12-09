@@ -248,6 +248,111 @@ def test_broken_timer_does_not_burst_and_the_loop_still_ends():
     assert run.outcome["stopped_by"] is None
 
 
+# ------------------------------------------------------------------ late wakes
+#
+# A late wake must never be "made up for": after a late publish the next one is
+# one interval after it, so the rate may fall below the requested one, but two
+# publishes are never closer than one interval (and a stall is not followed by
+# a catch-up burst).
+
+LATE_CASES = [(100.0, 0.3), (10.0, 1.0), (1000.0, 0.05)]
+LATE_CASE_IDS = [f"{f:g}Hz_x_{d:g}s" for f, d in LATE_CASES]
+LATE_FACTORS = [0.3, 1.5, 5.0]
+LATE_FACTOR_IDS = [f"late_{x:g}_intervals" for x in LATE_FACTORS]
+
+
+def late_model(frequency, intervals_late):
+    """Every sleep takes its request plus ``intervals_late`` intervals."""
+    lateness = intervals_late / frequency
+
+    def model(request):
+        return request + lateness
+
+    return model
+
+
+def stall_then_exact_model(frequency, stall_intervals):
+    """The first sleep is late by ``stall_intervals`` intervals, the rest exact."""
+    calls = {"n": 0}
+
+    def model(request):
+        calls["n"] += 1
+        return request + (stall_intervals / frequency if calls["n"] == 1 else 0.0)
+
+    return model
+
+
+def alternating_early_late_model(frequency):
+    """Sleeps alternate: 0.7 ms early, then 3 intervals late, and so on."""
+    calls = {"n": 0}
+
+    def model(request):
+        calls["n"] += 1
+        if calls["n"] % 2 == 1:
+            return max(0.0, request - 0.0007)
+        return request + 3.0 / frequency
+
+    return model
+
+
+def assert_never_faster_than_asked_when_late(run, frequency, duration, *, tolerance):
+    interval = 1.0 / frequency
+    bound = math.floor(duration * frequency) + 1
+    assert 1 <= run.count <= bound, f"{run.count} publishes, between 1 and {bound} allowed"
+    gap = run.min_gap()
+    if gap is not None:
+        assert gap >= interval - tolerance - EPS, (
+            f"two publishes only {gap * 1000:.3f} ms apart, interval is {interval * 1000:.3f} ms"
+        )
+    assert all(at < duration - EPS for at in run.publish_times), (
+        f"published at or after the {duration} s deadline: {run.publish_times[-3:]}"
+    )
+    assert run.sleep_calls <= 3 * run.count + 3, (
+        f"{run.sleep_calls} sleep calls for {run.count} publishes (busy spin)"
+    )
+    assert run.outcome["published_count"] == run.count
+    assert run.outcome["stopped_by"] is None
+
+
+@pytest.mark.parametrize("intervals_late", LATE_FACTORS, ids=LATE_FACTOR_IDS)
+@pytest.mark.parametrize("frequency,duration", LATE_CASES, ids=LATE_CASE_IDS)
+def test_every_sleep_late_never_publishes_closer_than_one_interval(
+    frequency, duration, intervals_late
+):
+    run = run_virtual(late_model(frequency, intervals_late), frequency, duration)
+    # Late wakes are never early: not one interval minus a tolerance, one interval.
+    assert_never_faster_than_asked_when_late(run, frequency, duration, tolerance=0.0)
+    # And the rate is lower than asked, never higher: with every wake late by
+    # L intervals a publish comes every 1 + L intervals (the first at once).
+    if intervals_late >= 1.0:
+        assert run.count < math.floor(duration * frequency) + 1 or run.count == 1
+
+
+STALL_CASES = [(100.0, 0.5), (10.0, 5.0), (1000.0, 0.1)]
+STALL_CASE_IDS = [f"{f:g}Hz_x_{d:g}s" for f, d in STALL_CASES]
+
+
+@pytest.mark.parametrize("frequency,duration", STALL_CASES, ids=STALL_CASE_IDS)
+def test_one_long_stall_is_not_followed_by_a_catch_up_burst(frequency, duration):
+    run = run_virtual(stall_then_exact_model(frequency, 20.0), frequency, duration)
+    interval = 1.0 / frequency
+    assert_never_faster_than_asked_when_late(run, frequency, duration, tolerance=0.0)
+    gaps = [b - a for a, b in zip(run.publish_times, run.publish_times[1:])]
+    # the test is not vacuous: the stall happened and the loop went on publishing after it
+    assert max(gaps) >= 20 * interval - EPS, gaps[:4]
+    assert run.count >= 4, run.publish_times
+    # after the stall: one publish per interval, exactly as before it
+    assert gaps[-1] == pytest.approx(interval, abs=1e-6)
+
+
+@pytest.mark.parametrize("frequency,duration", CASES, ids=CASE_IDS)
+def test_alternating_early_and_late_wakes_never_burst(frequency, duration):
+    run = run_virtual(alternating_early_late_model(frequency), frequency, duration)
+    assert_never_faster_than_asked_when_late(
+        run, frequency, duration, tolerance=tolerance_for(frequency)
+    )
+
+
 # --------------------------------------------------------------- stop / cancel
 
 
