@@ -18,7 +18,7 @@
 
 Every tool is free and open source. [Commercial support](#-commercial-support--integration) is available if you want help putting it on a real machine.
 
-## ⚡ Quickstart (30 seconds, Docker)
+## ⚡ Quickstart (Docker)
 
 You need Docker and an MCP client. ROS 2 itself does not have to be installed: the image contains it.
 
@@ -36,6 +36,8 @@ docker run -d --name demo-robot ros:jazzy-ros-base bash -c \
   'source /opt/ros/jazzy/setup.bash && ros2 topic pub -r 2 /chatter std_msgs/msg/String "{data: hello from the robot}"'
 ```
 
+Robot running on this machine or on your network, not in a container? On Docker's default network the server only discovers other containers. On Linux, add `--network host` to the `docker run` command, and pass the robot's DDS settings if it uses any (for example `-e ROS_DOMAIN_ID=7`). Discovery still depends on your DDS and network setup.
+
 Prefer `uv`? On a machine with ROS 2 installed and sourced (the server needs `rclpy`; use the Python that matches your distro, e.g. 3.12 on Jazzy):
 
 ```bash
@@ -44,8 +46,6 @@ uvx --python /usr/bin/python3 --from git+https://github.com/wise-vision/ros2_mcp
 ```
 
 Remove `-e ROS2_MCP_READONLY=1` (or the `--read-only` flag) only when you want the agent to be able to move things; see [Security](#-security-read-only-mode). Client-specific setup (VS Code Copilot, Claude Desktop, Warp, Codex CLI, custom messages): [installation guide](installation/README.md). Docs: [wisevision.tech/docs](https://wisevision.tech/docs/).
-
-> `mcp/ros2` in Docker's official MCP catalog (13,750 pulls at the time of writing) is built by Docker and lags our releases: it was last updated on 2026-02-04 and predates read-only mode. `wisevision/ros2_mcp` is built and pushed by this repository's CI and is the one the commands above use.
 
 ## 🧰 Tools
 
@@ -114,7 +114,6 @@ Other open-source ROS MCP servers exist. They make different trade-offs; pick by
 | Nodes and parameters | **No** dedicated tools yet | Yes (node and parameter tools) | Node listing |
 | Images and maps | Image topics as PNG, occupancy-grid map, point-cloud bird's-eye view | Image tool | Image retrieval for VLM analysis |
 | License | MPL-2.0 | Apache-2.0 | Apache-2.0 |
-| GitHub stars | 90 | 1,493 | 9 |
 
 When to pick another one: you need **ROS 1**, node or parameter tools, or you want the MCP server **off the robot** with only rosbridge exposed there: use `robotmcp/ros-mcp-server`. We do not claim to be better on every axis. What we offer: native `rclpy` access (no bridge process between the agent and DDS), a read-only mode that fails closed (a tool is registered in that mode only if it was explicitly reviewed as read-only, and a test fails when a new tool is unclassified), images, maps and point clouds returned as PNGs, the complete action lifecycle (goal, result, feedback, status, cancel), and commercial support if you need it. Something here is wrong or out of date? [Open an issue](https://github.com/wise-vision/ros2_mcp/issues) and we will fix it.
 
@@ -167,7 +166,7 @@ An agent connected to a real robot can move it. Start the server in **read-only 
 ```bash
 ROS2_MCP_READONLY=1 uv run mcp_ros_2_server      # env var
 uv run mcp_ros_2_server --read-only              # or CLI flag
-docker run -i --rm -e ROS2_MCP_READONLY=1 mcp/ros2
+docker run -i --rm -e ROS2_MCP_READONLY=1 wisevision/ros2_mcp:jazzy   # Docker
 ```
 
 In read-only mode the tools that change robot state are **not registered at all**: they do not appear in `list_tools`, and calling one returns an `Unknown tool` error. The hidden tools are:
