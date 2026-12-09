@@ -28,6 +28,12 @@ What these tests pin down, all on a real node:
 
 The QoS tests pass before and after the change: they are the guard against
 "fixing" the first one by dropping the lookup.
+
+Every test waits (bounded) until the server's node has discovered the
+subscriber before it publishes. With Fast DDS a subscriber in the same
+process is visible at once, but other RMW implementations may report it a
+moment later; without the wait the lookup could answer "no subscribers" and
+the test would fail for a reason that is not the code under test.
 """
 
 import asyncio
@@ -69,6 +75,14 @@ def _real_manager() -> ROS2Manager:
     manager = ROS2Manager()
     manager._discovery_warmed_up = True
     return manager
+
+
+def _wait_until_discovered(manager: ROS2Manager, topic: str, timeout: float = 15.0) -> None:
+    """Block until the server's node sees a subscriber on ``topic`` (bounded)."""
+    deadline = time.monotonic() + timeout
+    while not manager.node.get_subscriptions_info_by_topic(topic):
+        assert time.monotonic() < deadline, f"the server's node never discovered the subscriber on {topic}"
+        time.sleep(0.02)
 
 
 class _Listener:
@@ -136,6 +150,7 @@ def test_a_single_publish_creates_no_node(ros):
     manager = _real_manager()
     topic = "/publish_qos_lookup_test/no_node_single"
     listener = _Listener(topic, RELIABLE_LATCHED)
+    _wait_until_discovered(manager, topic)
 
     async def scenario():
         with _recorded_node_creations() as created:
@@ -157,6 +172,7 @@ def test_a_timed_publish_creates_no_node(ros):
     manager = _real_manager()
     topic = "/publish_qos_lookup_test/no_node_timed"
     listener = _Listener(topic, RELIABLE_LATCHED)
+    _wait_until_discovered(manager, topic)
 
     async def scenario():
         pump = asyncio.create_task(listener.pump(1.0))
@@ -193,6 +209,7 @@ def test_the_publisher_takes_its_qos_from_the_subscriber(ros, subscriber_qos, re
     manager = _real_manager()
     topic = f"/publish_qos_lookup_test/adopts_{reliability.name.lower()}"
     listener = _Listener(topic, subscriber_qos)
+    _wait_until_discovered(manager, topic)
 
     async def scenario():
         with _recorded_publisher_qos(manager) as seen:
@@ -234,10 +251,7 @@ def test_a_subscriber_in_another_process_decides_the_qos(ros):
     )
     try:
         assert child.stdout.readline().strip() == "ready"
-        deadline = time.monotonic() + 15.0
-        while not manager.node.get_subscriptions_info_by_topic(topic):
-            assert time.monotonic() < deadline, "the server's node never discovered the subscriber"
-            time.sleep(0.05)
+        _wait_until_discovered(manager, topic)
 
         async def scenario():
             with _recorded_publisher_qos(manager) as seen:
