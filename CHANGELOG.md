@@ -44,8 +44,20 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   `server.json` points at the immutable `:jazzy-<version>` image.
 - Images build from the official `ros:<distro>-ros-base` and compile `wisevision_msgs` themselves (no prebuilt base
   image), so every distro builds and picks up current base-image updates.
+- **Image builds and `apt-get install` steps in CI survive an apt mirror that is mid-sync.** An Ubuntu mirror
+  can serve an index that names packages it does not serve yet (`404  Not Found`, `File has unexpected size`,
+  `Hash Sum mismatch`) for 5 to 20 minutes, which failed `Build + smoke` four times in one day. The new
+  `scripts/retry_on_mirror_sync.sh` re-runs the build (or the install) up to 3 times, waiting 5 and then
+  10 minutes, and only when the output of that attempt shows one of those apt lines. Any other failure still
+  fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
 
 ### Fixed
+- The locked-environment check (`scripts/check_locked_env.py`) no longer fails every ROS 2 Rolling job. It reported
+  `colorama`, which `uv.lock` lists only for Windows and which Rolling's base image ships as `python3-colorama`. A
+  locked package that resolves from outside the venv is now reported only when this environment needs it: a
+  distribution in the venv requires it (markers and asked-for extras applied), or the venv has its own copy and
+  another copy shadows it. The check needs `packaging` (present in the ROS images) and fails with exit code 2
+  when it cannot import it, instead of skipping.
 - Same-host robots: topics were discovered but no messages arrived (Fast DDS shared memory can't cross the
   container's IPC namespace). Images now set `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. `RMW_FASTRTPS_USE_SHM` had no effect
   and is removed.
