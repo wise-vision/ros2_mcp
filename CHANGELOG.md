@@ -52,6 +52,12 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
 
 ### Fixed
+- `ros2_topic_publish` no longer creates a ROS node for every publish (a stop message included). It created
+  and destroyed a temporary node only to read the QoS of the topic's subscribers, blocking the event loop while
+  it did. It now asks the server's own node, with the same answer (400 of 400 comparisons). Measured on a loaded
+  development host (Jazzy, Fast DDS, subscriber in another process, 200 repeats, two runs): the temporary node took
+  12.2 ms at best, 24.6 to 30.6 ms median and 58.4 ms at worst; the server's own node took 0.2 ms at best,
+  0.3 to 0.4 ms median and 1.3 ms at worst.
 - The locked-environment check (`scripts/check_locked_env.py`) no longer fails every ROS 2 Rolling job. It reported
   `colorama`, which `uv.lock` lists only for Windows and which Rolling's base image ships as `python3-colorama`. A
   locked package that resolves from outside the venv is now reported only when this environment needs it: a
