@@ -284,37 +284,48 @@ def test_stop_flag_set_during_an_uvloop_early_wake_publishes_nothing_more():
     assert run.sleep_calls == 7  # no further wait once stopped
 
 
-def test_stop_is_checked_with_no_await_before_publish():
-    """Ordering guarantee under early wakes: a stopper that sets the flag and
-    publishes synchronously is never followed by a message from the loop."""
+def test_nothing_can_run_between_the_stop_check_and_the_publish():
+    """Ordering guarantee under early wakes. ``context_ok`` runs after the stop
+    check and right before ``publish()``; from there a stopper is scheduled
+    with ``call_soon``. It can only run if the loop task yields before it
+    publishes, so a stop message must still be the last message: an ``await``
+    inserted between the stop check and the publish would let the stopper
+    set the flag and publish its message first, and the loop would then
+    publish again after it."""
 
     async def scenario():
         registry = tp.TimedPublishRegistry()
+        loop = asyncio.get_running_loop()
         records = []
-        now = [1000.0]
+        context_calls = [0]
 
-        async def early_sleep(seconds):
-            # return early, but only after yielding once so other tasks run
+        async def early_sleep(_seconds):
+            # Returns early, always: yields once, like a real timer wait, and
+            # comes back at once. The loop keeps waiting until it is due.
             await asyncio.sleep(0)
-            now[0] += uvloop_model(seconds)
 
-        task = asyncio.create_task(
-            tp.run_registered_timed_publish(
-                registry,
-                "/cmd_vel",
-                lambda: records.append("move"),
-                frequency=100.0,
-                duration=30.0,
-                sleep=early_sleep,
-            )
+        def stopper():
+            assert registry.cancel("/cmd_vel") is True
+            records.append("STOP")  # no await between the stop and this publish
+
+        def context_ok():
+            context_calls[0] += 1
+            if context_calls[0] == 3:
+                loop.call_soon(stopper)
+            return True
+
+        outcome = await tp.run_registered_timed_publish(
+            registry,
+            "/cmd_vel",
+            lambda: records.append("move"),
+            frequency=100.0,
+            duration=30.0,
+            context_ok=context_ok,
+            sleep=early_sleep,
         )
-        while records.count("move") < 3:
-            await asyncio.sleep(0)
-        assert registry.cancel("/cmd_vel") is True
-        records.append("STOP")
-        outcome = await task
         assert outcome["stopped_by"] == "cancel_active_publish"
         assert records[-1] == "STOP", records
+        assert records.count("STOP") == 1 and records.count("move") == 3, records
 
     asyncio.run(scenario())
 
