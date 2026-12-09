@@ -341,13 +341,28 @@ def test_timed_publishes_on_different_topics_run_concurrently(mock_node_cls):
                 )
                 for topic in topics
             }
-            await asyncio.sleep(0.3)
+            # Wait for the condition, not for a fixed time: both loops
+            # registered and both publishers at 5 publishes or more. The
+            # deadline is generous so a loaded host cannot fail the test.
+            deadline = time.monotonic() + 10.0
+            while time.monotonic() < deadline:
+                if set(manager._timed_publish_registry.active_topics()) == set(topics) and all(
+                    publisher.publish.call_count >= 5 for publisher in publishers
+                ):
+                    break
+                await asyncio.sleep(0.005)
+            reached = {
+                "active_topics": sorted(manager._timed_publish_registry.active_topics()),
+                "publish_counts": [publisher.publish.call_count for publisher in publishers],
+            }
             # Both loops are registered at the same time: neither blocked
             # the other.
-            assert set(manager._timed_publish_registry.active_topics()) == set(topics)
+            assert set(manager._timed_publish_registry.active_topics()) == set(topics), (
+                f"both loops were not registered within 10 s, reached {reached}"
+            )
             for publisher in publishers:
                 assert publisher.publish.call_count >= 5, (
-                    "a timed publish made no progress while another ran"
+                    f"a timed publish made no progress while another ran, reached {reached}"
                 )
             for topic in topics:
                 assert manager.cancel_timed_publish(topic)["was_active"] is True
