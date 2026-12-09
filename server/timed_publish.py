@@ -53,6 +53,7 @@ the ROS 2 CI containers.
 
 import asyncio
 import math
+import time
 from collections.abc import Awaitable, Callable
 
 # Longest continuous publish a single tool call may run. A robot safety bound:
@@ -235,12 +236,15 @@ async def run_timed_publish_loop(
     ``duration`` on such a loop, never after it).
 
     ``clock``/``sleep`` are injection points for the tests (virtual time);
-    they default to the running event loop's clock and the signal's sleep.
+    they default to ``time.monotonic`` and the signal's sleep.
     """
     if stop_signal is None:
         stop_signal = StopSignal()
     if clock is None:
-        clock = asyncio.get_running_loop().time
+        # Not ``loop.time``: uvloop's is cached per loop iteration and only
+        # ticks in whole milliseconds, which would blur the gap between two
+        # publishes by up to a millisecond. Both are the same monotonic clock.
+        clock = time.monotonic
     if sleep is None:
         sleep = stop_signal.sleep
     interval = 1.0 / frequency
