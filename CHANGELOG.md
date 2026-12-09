@@ -57,6 +57,12 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
     `cancel_active_publish`) instead of no answer at all.
   - `duration` is capped at 300 seconds and `frequency` at 1000 Hz, for `ros2_topic_publish` and
     `ros2_publish_multiple_topics`.
+- A single `ros2_topic_publish` could be lost although the tool answered `published`: its publisher was removed
+  right after publishing, before reliable subscribers had acknowledged the message (a "stop" sent as the first
+  publish after a fresh server start was lost in 2 of 40 starts). It now waits, without blocking the server and
+  for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
+  The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
+  acknowledged in time (the status stays `published`).
 
 ## 2610 (2026-09-29)
 

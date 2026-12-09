@@ -2,8 +2,8 @@
   "provenance": {
     "release": "2610",
     "package_version": "2610",
-    "git_describe": "2610-23-g7f6aeab",
-    "source_sha": "7f6aeabd1d2caf7934c53d21c72cefaa3faecf66"
+    "git_describe": "2610-30-g37a0137",
+    "source_sha": "37a013775954378e4f59be648f41aaa5a635088a"
   },
   "tools": [
     {
@@ -600,7 +600,7 @@
     },
     {
       "name": "ros2_topic_publish",
-      "description": "Publish a message to a ROS 2 topic by name and message type using provided field values.\n            Supports single publish (default) or continuous publishing at a specified frequency for a duration.\n            Before **every** use of this tool, the agent must call 'ros2_topic_list' and 'ros2_interface_list'\n            to ensure the latest available topics and message types are known.\n\n            Continuous publishing (frequency + duration) keeps this request open for the whole duration\n            while the server keeps serving other tool calls. Only one continuous publish runs per topic\n            at a time. A running continuous publish is stopped by publishing to the same topic again —\n            e.g. a zero-velocity command — or by calling this tool with cancel_active_publish=true;\n            the stopped call then returns a normal result with status \"stopped\" (and stopped_by\n            \"newer_publish\" or \"cancel_active_publish\") and the stop message is guaranteed to be\n            the last published message. Cancelling this request also stops the loop. The topic is\n            matched by the name ROS resolves, so a relative and an absolute name of the same topic\n            stop each other.\n            duration is capped at 300 seconds and frequency at\n            1000 Hz.",
+      "description": "Publish a message to a ROS 2 topic by name and message type using provided field values.\n            Supports single publish (default) or continuous publishing at a specified frequency for a duration.\n            Before **every** use of this tool, the agent must call 'ros2_topic_list' and 'ros2_interface_list'\n            to ensure the latest available topics and message types are known.\n\n            Continuous publishing (frequency + duration) keeps this request open for the whole duration\n            while the server keeps serving other tool calls. Only one continuous publish runs per topic\n            at a time. A running continuous publish is stopped by publishing to the same topic again —\n            e.g. a zero-velocity command — or by calling this tool with cancel_active_publish=true;\n            the stopped call then returns a normal result with status \"stopped\" (and stopped_by\n            \"newer_publish\" or \"cancel_active_publish\") and the stop message is guaranteed to be\n            the last published message. Cancelling this request also stops the loop. The topic is\n            matched by the name ROS resolves, so a relative and an absolute name of the same topic\n            stop each other.\n            duration is capped at 300 seconds and frequency at\n            1000 Hz.\n\n            A single publish waits (without blocking the server, for at most 5 s) until reliable subscribers acknowledged the message and reports \"acknowledged\": true means \"no reliable subscriber is still missing the message\", not \"somebody received it\", and false adds a \"warning\" while status stays \"published\".",
       "input_schema": {
         "properties": {
           "cancel_active_publish": {
