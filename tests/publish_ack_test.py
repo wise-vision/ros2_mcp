@@ -405,6 +405,51 @@ def test_zero_timeout_returns_at_once_while_a_sample_is_unacknowledged(ros):
         node.destroy_node()
 
 
+def test_a_subscriber_that_cannot_acknowledge_ends_the_wait_with_a_warning(ros):
+    """Real node, real reliable subscriber in another process that is stopped
+    (so it can never acknowledge): the call ends after the limit, says
+    ``acknowledged: false`` with a warning and still answers ``published``.
+    Once the subscriber runs again, a new publish is acknowledged at once."""
+    manager = _real_manager()
+    topic = "/publish_ack_test/stopped_reader"
+    child = subprocess.Popen([sys.executable, "-c", _STOPPABLE_SUBSCRIBER])
+
+    async def publish():
+        t0 = time.monotonic()
+        result = await asyncio.wait_for(
+            manager.publish_to_topic(topic, STRING, {"data": "stop"}), timeout=4.0
+        )
+        return result, time.monotonic() - t0
+
+    try:
+        deadline = time.monotonic() + 15.0
+        while manager.node.count_subscribers(topic) < 1 and time.monotonic() < deadline:
+            time.sleep(0.05)
+        assert manager.node.count_subscribers(topic) == 1, "the helper subscriber did not match"
+        os.kill(child.pid, signal.SIGSTOP)
+        time.sleep(0.3)
+
+        with patch.object(_rm, "PUBLISH_ACK_TIMEOUT_SEC", 0.5):
+            result, seconds = asyncio.run(publish())
+        assert result["status"] == "published"
+        assert result["acknowledged"] is False
+        assert "warning" in result and "acknowledge" in result["warning"]
+        assert 0.45 <= seconds < 2.0, f"the call ended after {seconds:.2f}s, the limit was 0.5 s"
+
+        os.kill(child.pid, signal.SIGCONT)
+        time.sleep(1.0)
+        result, seconds = asyncio.run(publish())
+        assert result["acknowledged"] is True
+        assert seconds < 1.0
+    finally:
+        try:
+            os.kill(child.pid, signal.SIGCONT)
+        except ProcessLookupError:
+            pass
+        child.terminate()
+        child.wait(timeout=10)
+
+
 class _Listener:
     def __init__(self, topic: str):
         self.node = rclpy.create_node("publish_ack_live_listener")
