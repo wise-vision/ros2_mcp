@@ -57,6 +57,10 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
     `cancel_active_publish`) instead of no answer at all.
   - `duration` is capped at 300 seconds and `frequency` at 1000 Hz, for `ros2_topic_publish` and
     `ros2_publish_multiple_topics`.
+- A timed publish (`frequency` + `duration`) could publish far faster than asked, for example 80 messages instead of 30
+  for 100 Hz over 0.3 s, when the server ran on the uvloop event loop (used automatically when uvloop is installed;
+  its timers can wake up to 1 ms early). Timed publishes now never exceed the requested frequency, whatever the
+  event loop does.
 
 ## 2610 (2026-09-29)
 
