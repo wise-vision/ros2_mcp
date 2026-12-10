@@ -64,6 +64,10 @@ def test_topic_name_cannot_end_the_config_script(value):
     assert "<!--" not in payload
 
 
+class _Session:
+    """Stands in for mcp's ServerSession: a plain, weak-referenceable object."""
+
+
 def _in_session(session):
     return request_ctx.set(SimpleNamespace(session=session))
 
@@ -77,7 +81,7 @@ def _viewer_config_tool() -> dict:
 
 
 def test_a_session_does_not_see_another_sessions_viewer_config():
-    a, b = object(), object()
+    a, b = _Session(), _Session()
     token = _in_session(a)
     try:
         ROS2ViewerApp().run_tool({"topic_name": "/session_a/camera"})
@@ -102,10 +106,7 @@ def test_a_session_does_not_see_another_sessions_viewer_config():
 
 
 def test_config_of_a_closed_session_is_dropped():
-    class Session:
-        pass
-
-    a = Session()
+    a = _Session()
     token = _in_session(a)
     try:
         ROS2ViewerApp().run_tool({"topic_name": "/gone"})
