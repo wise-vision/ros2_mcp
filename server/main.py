@@ -50,7 +50,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="append",
         default=[h for h in os.environ.get("ROS2_MCP_ALLOWED_HOSTS", "").split(",") if h],
         metavar="HOST[:PORT]",
-        help="streamable-http only: accept only these Host headers (DNS-rebinding "
+        help="streamable-http and sse: accept only these Host headers (DNS-rebinding "
         "protection); '*' wildcards the port, e.g. 'localhost:*'. Repeatable. "
         "Env: ROS2_MCP_ALLOWED_HOSTS (comma separated). Without it, a loopback "
         "bind allows localhost only and other binds are unchecked.",

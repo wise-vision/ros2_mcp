@@ -22,6 +22,7 @@ Spec: https://modelcontextprotocol.io/docs/concepts/transports#streamable-http
 
 import functools
 import json
+import logging
 import socket
 import threading
 import time
@@ -33,6 +34,7 @@ import pytest
 import uvicorn
 from mcp import types
 from mcp.client.session import ClientSession
+from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.server.lowlevel.server import Server
 
@@ -361,6 +363,100 @@ def test_loopback_bind_prints_no_warning(capsys):
     assert capsys.readouterr().err == ""
 
 
+# --- legacy SSE: same DNS-rebinding protection as Streamable HTTP --------------------
+
+
+class _CaptureServe(_NoServe):
+    """Stands in for uvicorn.Server and keeps the ASGI app it was asked to serve."""
+
+    apps: list = []
+
+    def __init__(self, config):
+        _CaptureServe.apps.append(config.app)
+
+
+async def _sse_app_async(**kwargs):
+    """The app run_sse_async really serves, captured instead of bound to a port."""
+    _CaptureServe.apps = []
+    with patch("server.transport.uvicorn.Server", _CaptureServe):
+        await _mixin(**kwargs).run_sse_async()
+    return _CaptureServe.apps[0]
+
+
+def _sse_app(**kwargs):
+    return anyio.run(functools.partial(_sse_app_async, **kwargs))
+
+
+async def _sse_get_status(client, **kwargs):
+    """Status of GET /sse; an accepted stream never ends, so it is reported as such."""
+    try:
+        with anyio.fail_after(5):
+            return (await client.get("/sse", **kwargs)).status_code
+    except TimeoutError:
+        return "accepted: event stream opened"
+
+
+# POST /messages/ without a session id passes the security check and then fails
+# with 400; a rejected Host fails first with 421, a rejected Origin with 403.
+# GET /sse is only probed with rejected headers: an accepted one streams forever.
+
+
+@async_test
+@pytest.mark.parametrize("bind", ["127.0.0.1", "localhost", "::1"])
+async def test_sse_loopback_bind_rejects_foreign_host_header(bind):
+    app = await _sse_app_async(host=bind)
+    async with _client(app, host="evil.example") as bad:
+        assert await _sse_get_status(bad) == 421
+        assert (await bad.post("/messages/", json=INIT)).status_code == 421
+    async with _client(app, host="localhost:8123") as good:
+        assert (await good.post("/messages/", json=INIT)).status_code == 400
+
+
+@async_test
+async def test_sse_loopback_bind_rejects_foreign_origin():
+    app = await _sse_app_async(host="127.0.0.1")
+    async with _client(app) as client:
+        evil = {"Origin": "https://evil.example"}
+        assert await _sse_get_status(client, headers=evil) == 403
+        r = await client.post("/messages/", json=INIT, headers=evil)
+        assert r.status_code == 403
+        r = await client.post(
+            "/messages/", json=INIT, headers={"Origin": "http://localhost:3000"}
+        )
+        assert r.status_code == 400
+
+
+@async_test
+async def test_sse_explicit_allowed_hosts_apply_to_a_wildcard_bind():
+    app = await _sse_app_async(host="0.0.0.0", allowed_hosts=["robot.lan:8123"])
+    async with _client(app, host="robot.lan:8123") as good:
+        assert (await good.post("/messages/", json=INIT)).status_code == 400
+    async with _client(app, host="evil.example") as bad:
+        assert await _sse_get_status(bad) == 421
+
+
+@async_test
+async def test_sse_wildcard_bind_without_allow_list_is_unchecked():
+    """Same documented limit as Streamable HTTP."""
+    app = await _sse_app_async(host="0.0.0.0")
+    async with _client(app, host="robot.lan:8123") as client:
+        assert (await client.post("/messages/", json=INIT)).status_code == 400
+
+
+def test_sse_app_does_not_send_tracebacks_to_clients():
+    assert _sse_app(host="127.0.0.1").debug is False
+
+
+def test_sse_non_loopback_bind_prints_no_auth_warning(capsys):
+    _sse_app(host="0.0.0.0")
+    assert "no authentication" in capsys.readouterr().err
+
+
+def test_sse_loopback_bind_prints_no_warning(capsys):
+    _sse_app(host="127.0.0.1")
+    assert capsys.readouterr().err == ""
+
+
 # --- real socket + the MCP SDK client ----------------------------------------------
 
 
@@ -400,3 +496,58 @@ async def test_sdk_client_over_a_real_socket():
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@async_test
+@pytest.mark.parametrize("hostile", [False, True])
+async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect(hostile):
+    """Legacy SSE end to end: the DNS-rebinding check lets a localhost client in,
+    turns a foreign Host away with 421, and neither a client hanging up nor a
+    rejection is logged as a server crash."""
+    port = _free_port()
+    app = await _sse_app_async(host="127.0.0.1", port=port)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    # uvicorn.Config runs dictConfig: it stops propagation on uvicorn's loggers
+    # and drops their handlers, so attach after it, to the logger that reports
+    # "Exception in ASGI application" itself.
+    errors = _Records()
+    logging.getLogger("uvicorn.error").addHandler(errors)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started, "uvicorn did not start"
+        if hostile:
+            async with httpx.AsyncClient() as client:
+                r = await client.get(
+                    f"http://127.0.0.1:{port}/sse",
+                    headers={"Host": f"evil.example:{port}"},
+                    timeout=5,
+                )
+            assert r.status_code == 421
+        else:
+            with anyio.fail_after(20):
+                async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+            assert [t.name for t in tools.tools] == ["ping"]
+        await anyio.sleep(0.5)  # let the server finish the closed request
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        logging.getLogger("uvicorn.error").removeHandler(errors)
+    assert not errors.records, errors.records[0].getMessage()

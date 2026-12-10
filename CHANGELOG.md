@@ -52,6 +52,12 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
 
 ### Fixed
+- The SSE transport (`--transport sse`) now checks `Host` and `Origin` like Streamable HTTP does: a loopback bind
+  accepts localhost only, `--allowed-host` / `ROS2_MCP_ALLOWED_HOSTS` apply to it, and other hosts get 421/403.
+  Before, it checked neither, so a web page open on the operator's machine could reach a loopback SSE server
+  (DNS rebinding) and call its tools. It also no longer runs in Starlette debug mode, which sent Python tracebacks
+  to HTTP callers, no longer logs an exception each time an SSE client disconnects, and prints the same
+  no-authentication warning as Streamable HTTP on a non-loopback bind.
 - `ros2_topic_publish` no longer creates a ROS node for every publish (a stop message included). It created
   and destroyed a temporary node only to read the QoS of the topic's subscribers, blocking the event loop while
   it did. It now asks the server's own node, with the same answer (400 of 400 comparisons). Measured on a loaded
