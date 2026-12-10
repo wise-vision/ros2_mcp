@@ -199,7 +199,7 @@ docker run --rm -p 127.0.0.1:8123:8123 \
 | `--host` | `ROS2_MCP_HOST` | `127.0.0.1` | `0.0.0.0` inside a container |
 | `--port` | `ROS2_MCP_PORT` | `8123` | |
 | `--allowed-host HOST[:PORT]` | `ROS2_MCP_ALLOWED_HOSTS` | localhost only on a loopback bind | accepted `Host` headers (DNS-rebinding protection); repeatable / comma-separated; `*` matches any port |
-| `--stateless`, `--json-response` | | off | no per-client session state; plain JSON instead of an event stream |
+| `--stateless`, `--json-response` | | off | no per-client session state (so the Viewer App does not keep its last config between requests); plain JSON instead of an event stream |
 
 > ⚠️ **There is no authentication.** Anyone who can reach the port can use every tool, including publishing to topics. Keep it on loopback or a private network, put an authenticating reverse proxy in front of anything wider, and consider [read-only mode](#-security-read-only-mode). The server prints a warning when it binds to a non-loopback address.
 

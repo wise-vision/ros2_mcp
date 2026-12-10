@@ -13,8 +13,25 @@ from copy import deepcopy
 from importlib import resources
 import json
 import logging
+import weakref
 
-_LAST_VIEWER_CONFIG: dict | None = None
+from mcp.server.lowlevel.server import request_ctx
+
+
+class _NoSession:
+    """Key for calls made outside an MCP request (direct calls, tests)."""
+
+
+_NO_SESSION = _NoSession()
+
+# The last Viewer App config, per MCP session. Streamable HTTP and SSE serve many
+# sessions from one process, and a config holds caller-supplied text, so one
+# session must never be served another's. Weak keys: a closed session's entry goes.
+_VIEWER_CONFIGS: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
+
+# Characters that could end or confuse the inline <script> the config is written
+# into ("</script", "<!--"). json.dumps already escapes U+2028/U+2029 (ensure_ascii).
+_SCRIPT_SAFE = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 
 
 def _read_viewer_html() -> str:
@@ -50,13 +67,32 @@ def _read_viewer_html() -> str:
         return template.replace("/*__APP_JS__*/", fallback_script)
 
 
+def _session_key() -> object:
+    try:
+        return request_ctx.get().session
+    except LookupError:
+        return _NO_SESSION
+
+
 def _set_last_viewer_config(config: dict | None) -> None:
-    global _LAST_VIEWER_CONFIG
-    _LAST_VIEWER_CONFIG = deepcopy(config) if config else None
+    key = _session_key()
+    if config:
+        _VIEWER_CONFIGS[key] = deepcopy(config)
+    else:
+        _VIEWER_CONFIGS.pop(key, None)
 
 
 def get_last_viewer_config() -> dict | None:
-    return deepcopy(_LAST_VIEWER_CONFIG) if _LAST_VIEWER_CONFIG else None
+    config = _VIEWER_CONFIGS.get(_session_key())
+    return deepcopy(config) if config else None
+
+
+def _reset_viewer_configs() -> None:
+    _VIEWER_CONFIGS.clear()
+
+
+def _stored_config_count() -> int:
+    return len(_VIEWER_CONFIGS)
 
 
 def get_viewer_html(config: dict | None = None) -> str:
@@ -66,7 +102,7 @@ def get_viewer_html(config: dict | None = None) -> str:
     if not config:
         return html
     try:
-        payload = json.dumps(config, separators=(",", ":"))
+        payload = json.dumps(config, separators=(",", ":")).translate(_SCRIPT_SAFE)
     except TypeError:
         return html
     snippet = f"<script>window.__ROS2_VIEWER_CONFIG__={payload};</script>"
