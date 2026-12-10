@@ -508,9 +508,11 @@ class _Records(logging.Handler):
 
 
 @async_test
-async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect():
+@pytest.mark.parametrize("hostile", [False, True])
+async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect(hostile):
     """Legacy SSE end to end: the DNS-rebinding check lets a localhost client in,
-    and a client hanging up is not logged as a server crash."""
+    turns a foreign Host away with 421, and neither a client hanging up nor a
+    rejection is logged as a server crash."""
     port = _free_port()
     app = await _sse_app_async(host="127.0.0.1", port=port)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
@@ -528,12 +530,21 @@ async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect():
                 break
             time.sleep(0.05)
         assert server.started, "uvicorn did not start"
-        with anyio.fail_after(20):
-            async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
-                async with ClientSession(read, write) as session:
-                    await session.initialize()
-                    tools = await session.list_tools()
-        assert [t.name for t in tools.tools] == ["ping"]
+        if hostile:
+            async with httpx.AsyncClient() as client:
+                r = await client.get(
+                    f"http://127.0.0.1:{port}/sse",
+                    headers={"Host": f"evil.example:{port}"},
+                    timeout=5,
+                )
+            assert r.status_code == 421
+        else:
+            with anyio.fail_after(20):
+                async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
+                    async with ClientSession(read, write) as session:
+                        await session.initialize()
+                        tools = await session.list_tools()
+            assert [t.name for t in tools.tools] == ["ping"]
         await anyio.sleep(0.5)  # let the server finish the closed request
     finally:
         server.should_exit = True

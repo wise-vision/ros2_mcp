@@ -91,7 +91,8 @@ class TransportMixin:
         # Wrapping ASGI app in a HTTP-style endpoint
         async def sse_endpoint(request: Request) -> Response:
             # Reject here, before the stream starts: connect_sse would send the
-            # same 4xx and then raise, which the server logs as a crash.
+            # same 4xx and then raise, which the server logs as a crash. The SDK's
+            # own check inside connect_sse stays as a backstop.
             rejection = await security.validate_request(request, is_post=False)
             if rejection is not None:
                 return rejection
