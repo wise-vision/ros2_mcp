@@ -25,10 +25,14 @@ import json
 import re
 from types import SimpleNamespace
 
+import anyio
 import pytest
-from mcp.server.lowlevel.server import request_ctx
+from mcp.server.lowlevel.helper_types import ReadResourceContents
+from mcp.server.lowlevel.server import Server, request_ctx
+from mcp.shared.memory import create_connected_server_and_client_session
 
 from server import ros2_viewer_app
+from server.toolhandler import execute_tool_handler
 from server.tools_ros2_viewer import ROS2ViewerApp, ROS2ViewerConfig
 
 PREFIX = "<script>window.__ROS2_VIEWER_CONFIG__="
@@ -112,8 +116,58 @@ def test_config_of_a_closed_session_is_dropped():
         ROS2ViewerApp().run_tool({"topic_name": "/gone"})
     finally:
         request_ctx.reset(token)
+    assert ros2_viewer_app._stored_config_count() == 1
     del a
     import gc
 
     gc.collect()
     assert ros2_viewer_app._stored_config_count() == 0
+
+
+def _viewer_server() -> Server:
+    """The viewer's tool and resource wired the way server/server.py wires them:
+    tools through execute_tool_handler (a worker thread for sync handlers),
+    the resource through get_viewer_html_with_last_config, under real MCP sessions."""
+    srv = Server("viewer-test")
+    handlers = {h.name: h for h in (ROS2ViewerApp(), ROS2ViewerConfig())}
+
+    @srv.list_tools()
+    async def _list_tools():
+        return [h.get_tool_description() for h in handlers.values()]
+
+    @srv.call_tool()
+    async def _call_tool(name, arguments):
+        return await execute_tool_handler(handlers[name], arguments)
+
+    @srv.read_resource()
+    async def _read_resource(uri):
+        html = ros2_viewer_app.get_viewer_html_with_last_config()
+        return [ReadResourceContents(content=html, mime_type="text/html;profile=mcp-app")]
+
+    return srv
+
+
+def test_two_real_mcp_sessions_keep_their_own_viewer_config():
+    """Same property as above, through the SDK's own request dispatch and the
+    to_thread hop, instead of a hand-set request context."""
+
+    async def scenario():
+        srv = _viewer_server()
+        async with create_connected_server_and_client_session(srv) as a:
+            async with create_connected_server_and_client_session(srv) as b:
+                await a.call_tool("ros2_viewer_app", {"topic_name": "/a/cam"})
+                await b.call_tool("ros2_viewer_app", {"topic_name": "/b/lidar"})
+
+                async def seen(session):
+                    res = await session.read_resource("ui://ros2-viewer/app")
+                    tool = await session.call_tool("ros2_viewer_config", {})
+                    return res.contents[0].text, json.loads(tool.content[0].text)
+
+                html_a, cfg_a = await seen(a)
+                html_b, cfg_b = await seen(b)
+        assert "/a/cam" in html_a and "/b/lidar" not in html_a
+        assert "/b/lidar" in html_b and "/a/cam" not in html_b
+        assert cfg_a["topicName"] == "/a/cam"
+        assert cfg_b["topicName"] == "/b/lidar"
+
+    anyio.run(scenario)
