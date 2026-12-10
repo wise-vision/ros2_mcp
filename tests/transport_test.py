@@ -22,6 +22,7 @@ Spec: https://modelcontextprotocol.io/docs/concepts/transports#streamable-http
 
 import functools
 import json
+import logging
 import socket
 import threading
 import time
@@ -33,6 +34,7 @@ import pytest
 import uvicorn
 from mcp import types
 from mcp.client.session import ClientSession
+from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.server.lowlevel.server import Server
 
@@ -494,3 +496,47 @@ async def test_sdk_client_over_a_real_socket():
     finally:
         server.should_exit = True
         thread.join(timeout=10)
+
+
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__(level=logging.ERROR)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@async_test
+async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect():
+    """Legacy SSE end to end: the DNS-rebinding check lets a localhost client in,
+    and a client hanging up is not logged as a server crash."""
+    port = _free_port()
+    app = await _sse_app_async(host="127.0.0.1", port=port)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    # uvicorn.Config runs dictConfig: it stops propagation on uvicorn's loggers
+    # and drops their handlers, so attach after it, to the logger that reports
+    # "Exception in ASGI application" itself.
+    errors = _Records()
+    logging.getLogger("uvicorn.error").addHandler(errors)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started, "uvicorn did not start"
+        with anyio.fail_after(20):
+            async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
+                async with ClientSession(read, write) as session:
+                    await session.initialize()
+                    tools = await session.list_tools()
+        assert [t.name for t in tools.tools] == ["ping"]
+        await anyio.sleep(0.5)  # let the server finish the closed request
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        logging.getLogger("uvicorn.error").removeHandler(errors)
+    assert not errors.records, errors.records[0].getMessage()

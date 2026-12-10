@@ -12,7 +12,10 @@ from mcp.server.lowlevel.server import Server as BaseServer
 from mcp.server.sse import SseServerTransport
 from mcp.server.stdio import stdio_server
 from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
-from mcp.server.transport_security import TransportSecuritySettings
+from mcp.server.transport_security import (
+    TransportSecurityMiddleware,
+    TransportSecuritySettings,
+)
 from starlette.requests import Request
 from starlette.responses import Response
 from starlette.routing import Route, Mount
@@ -70,7 +73,12 @@ class TransportMixin:
         Kept here for backward compatibility with existing SSE clients;
         prefer "streamable-http" for new integrations.
         """
-        sse = SseServerTransport(message_path)
+        self._warn_if_unauthenticated_bind()
+        # Same DNS-rebinding protection as Streamable HTTP: without it a web page
+        # the operator visits can reach a loopback-bound server and call tools.
+        security_settings = self._transport_security()
+        sse = SseServerTransport(message_path, security_settings=security_settings)
+        security = TransportSecurityMiddleware(security_settings)
 
         async def handle_sse(scope: Scope, receive: Receive, send: Send):
             async with sse.connect_sse(scope, receive, send) as streams:
@@ -82,13 +90,22 @@ class TransportMixin:
 
         # Wrapping ASGI app in a HTTP-style endpoint
         async def sse_endpoint(request: Request) -> Response:
+            # Reject here, before the stream starts: connect_sse would send the
+            # same 4xx and then raise, which the server logs as a crash.
+            rejection = await security.validate_request(request, is_post=False)
+            if rejection is not None:
+                return rejection
+
             async def _asgi_app(scope, receive, send):
                 await handle_sse(scope, receive, send)
 
-            return await _asgi_app(request.scope, request.receive, request._send)
+            await _asgi_app(request.scope, request.receive, request._send)
+            # The stream already answered; an empty Response keeps Starlette from
+            # calling None (a TypeError logged on every client disconnect).
+            return Response()
 
+        # debug stays off: Starlette's debug mode returns tracebacks to HTTP callers.
         app = Starlette(
-            debug=True,
             routes=[
                 Route(sse_path, endpoint=sse_endpoint, methods=["GET"]),
                 Mount(message_path, app=sse.handle_post_message),
@@ -104,8 +121,18 @@ class TransportMixin:
         server = uvicorn.Server(config)
         await server.serve()
 
+    def _warn_if_unauthenticated_bind(self) -> None:
+        if not _is_loopback(self._host):
+            print(
+                f"WARNING: ROS2 MCP is listening on {self._host}:{self._port} with no "
+                "authentication. Anyone who can reach this port can drive the robot. "
+                "Keep it on a private network or behind an authenticating reverse "
+                "proxy, and consider --read-only.",
+                file=sys.stderr,
+            )
+
     def _transport_security(self) -> TransportSecuritySettings | None:
-        """DNS-rebinding protection for the Streamable HTTP endpoint.
+        """DNS-rebinding protection for the HTTP transports (Streamable HTTP and SSE).
 
         This server can publish to topics and call services, so a web page the
         operator visits must not be able to reach a loopback-bound instance by
@@ -175,14 +202,7 @@ class TransportMixin:
 
         See https://modelcontextprotocol.io/docs/concepts/transports#streamable-http.
         """
-        if not _is_loopback(self._host):
-            print(
-                f"WARNING: ROS2 MCP is listening on {self._host}:{self._port} with no "
-                "authentication. Anyone who can reach this port can drive the robot. "
-                "Keep it on a private network or behind an authenticating reverse "
-                "proxy, and consider --read-only.",
-                file=sys.stderr,
-            )
+        self._warn_if_unauthenticated_bind()
         app = self.build_streamable_http_app(
             path=path, json_response=json_response, stateless=stateless
         )
