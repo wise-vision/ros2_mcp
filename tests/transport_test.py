@@ -361,6 +361,100 @@ def test_loopback_bind_prints_no_warning(capsys):
     assert capsys.readouterr().err == ""
 
 
+# --- legacy SSE: same DNS-rebinding protection as Streamable HTTP --------------------
+
+
+class _CaptureServe(_NoServe):
+    """Stands in for uvicorn.Server and keeps the ASGI app it was asked to serve."""
+
+    apps: list = []
+
+    def __init__(self, config):
+        _CaptureServe.apps.append(config.app)
+
+
+async def _sse_app_async(**kwargs):
+    """The app run_sse_async really serves, captured instead of bound to a port."""
+    _CaptureServe.apps = []
+    with patch("server.transport.uvicorn.Server", _CaptureServe):
+        await _mixin(**kwargs).run_sse_async()
+    return _CaptureServe.apps[0]
+
+
+def _sse_app(**kwargs):
+    return anyio.run(functools.partial(_sse_app_async, **kwargs))
+
+
+async def _sse_get_status(client, **kwargs):
+    """Status of GET /sse; an accepted stream never ends, so it is reported as such."""
+    try:
+        with anyio.fail_after(5):
+            return (await client.get("/sse", **kwargs)).status_code
+    except TimeoutError:
+        return "accepted: event stream opened"
+
+
+# POST /messages/ without a session id passes the security check and then fails
+# with 400; a rejected Host fails first with 421, a rejected Origin with 403.
+# GET /sse is only probed with rejected headers: an accepted one streams forever.
+
+
+@async_test
+@pytest.mark.parametrize("bind", ["127.0.0.1", "localhost", "::1"])
+async def test_sse_loopback_bind_rejects_foreign_host_header(bind):
+    app = await _sse_app_async(host=bind)
+    async with _client(app, host="evil.example") as bad:
+        assert await _sse_get_status(bad) == 421
+        assert (await bad.post("/messages/", json=INIT)).status_code == 421
+    async with _client(app, host="localhost:8123") as good:
+        assert (await good.post("/messages/", json=INIT)).status_code == 400
+
+
+@async_test
+async def test_sse_loopback_bind_rejects_foreign_origin():
+    app = await _sse_app_async(host="127.0.0.1")
+    async with _client(app) as client:
+        evil = {"Origin": "https://evil.example"}
+        assert await _sse_get_status(client, headers=evil) == 403
+        r = await client.post("/messages/", json=INIT, headers=evil)
+        assert r.status_code == 403
+        r = await client.post(
+            "/messages/", json=INIT, headers={"Origin": "http://localhost:3000"}
+        )
+        assert r.status_code == 400
+
+
+@async_test
+async def test_sse_explicit_allowed_hosts_apply_to_a_wildcard_bind():
+    app = await _sse_app_async(host="0.0.0.0", allowed_hosts=["robot.lan:8123"])
+    async with _client(app, host="robot.lan:8123") as good:
+        assert (await good.post("/messages/", json=INIT)).status_code == 400
+    async with _client(app, host="evil.example") as bad:
+        assert await _sse_get_status(bad) == 421
+
+
+@async_test
+async def test_sse_wildcard_bind_without_allow_list_is_unchecked():
+    """Same documented limit as Streamable HTTP."""
+    app = await _sse_app_async(host="0.0.0.0")
+    async with _client(app, host="robot.lan:8123") as client:
+        assert (await client.post("/messages/", json=INIT)).status_code == 400
+
+
+def test_sse_app_does_not_send_tracebacks_to_clients():
+    assert _sse_app(host="127.0.0.1").debug is False
+
+
+def test_sse_non_loopback_bind_prints_no_auth_warning(capsys):
+    _sse_app(host="0.0.0.0")
+    assert "no authentication" in capsys.readouterr().err
+
+
+def test_sse_loopback_bind_prints_no_warning(capsys):
+    _sse_app(host="127.0.0.1")
+    assert capsys.readouterr().err == ""
+
+
 # --- real socket + the MCP SDK client ----------------------------------------------
 
 
