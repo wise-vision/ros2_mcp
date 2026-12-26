@@ -170,6 +170,9 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
         return Tool(
             name=self.name,
             description="""Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.
+            Publisher discovery can add up to MCP_ROS_DISCOVERY_TIMEOUT_SEC (default 5 seconds).
+            The reply reports discovery_wait_s and publisher_count at the end of discovery
+            (matched, or graph-visible on Humble).
             Before **every** use of this tool, the agent must call 'ros2_topic_list'
             to ensure it has the latest available topics""",
             inputSchema={
@@ -181,7 +184,7 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
                     },
                     "duration": {
                         "type": "number",
-                        "description": "If provided, collects messages for this many seconds.",
+                        "description": "If provided, collects messages for this many seconds after discovery.",
                     },
                     "message_limit": {
                         "type": "integer",
@@ -222,13 +225,13 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
         # Handle messages
         messages = result if isinstance(result, list) else result.get("messages", [])
         count = len(messages) if isinstance(result, list) else result.get("count", 0)
-        
-        outputs.append(
-            TextContent(
-                type="text",
-                text=f"[{topic_name}] {count} messages received."
+        summary = f"[{topic_name}] {count} messages received."
+        if isinstance(result, dict) and "discovery_wait_s" in result:
+            summary += (
+                f"\npublisher_count={result['publisher_count']} ({result['publisher_count_source']}), "
+                f"discovery_wait_s={result['discovery_wait_s']}"
             )
-        )
+        outputs.append(TextContent(type="text", text=summary))
 
         for i, msg in enumerate(messages):
             # Check if message is an image

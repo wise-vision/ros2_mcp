@@ -65,7 +65,7 @@
         },
         {
           "name": "MCP_ROS_DISCOVERY_TIMEOUT_SEC",
-          "description": "Max time (seconds) to wait during discovery warm-up",
+          "description": "Maximum seconds for discovery warm-up and separately for each topic subscription",
           "isRequired": false,
           "value": "5.0"
         },
