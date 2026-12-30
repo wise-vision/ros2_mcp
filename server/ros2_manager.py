@@ -221,7 +221,7 @@ class TopicReceiver:
         try:
             return bool(self._node.count_publishers(self._topic_name))
         except RuntimeError:
-            return False
+            return True  # cannot tell: do not hold the call up for it
 
     def _subscribe(self) -> None:
         """(Re-)create the subscription if the QoS the publishers call for has changed."""
@@ -240,12 +240,13 @@ class TopicReceiver:
         """Advance the state. Returns how long the executor may spin before the next update."""
         now = time.monotonic()
         deadline = None
-        if self._ready_at is None:
-            # A publisher that appeared after the call started may need a different QoS.
-            if self._seen_at is None and not self.received and self._publisher_visible():
-                self._seen_at = now
-                self._subscribe()
+        # A publisher that appeared after the call started may need a different QoS, also when the
+        # window is already running.
+        if self._seen_at is None and not self.received and self._publisher_visible():
+            self._seen_at = now
+            self._subscribe()
 
+        if self._ready_at is None:
             count_matched = getattr(self._subscription, "get_publisher_count", None)
             try:
                 self.publisher_count = (

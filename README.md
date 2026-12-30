@@ -220,7 +220,8 @@ starts, inside and outside Docker.
 
 - `MCP_ROS_SUBSCRIBE_DISCOVERY_SEC` (default: `5.0`, `0` = no wait): the longest a new subscription waits.
   It is separate from the warm-up's `MCP_ROS_DISCOVERY_TIMEOUT_SEC`.
-- If no publisher is visible yet, the server waits for one and matches its QoS (best effort, latched).
+- If no publisher is visible yet, the server waits for one. The first publisher that appears during the wait or
+  the window is matched with its own QoS (best effort, latched).
 - Humble cannot tell whether a subscription is connected, so once a publisher is visible the server listens
   for up to 1 second more (never past the limit), or until the first message, before the window starts.
 - Messages received while waiting count toward `message_limit`. With only a count limit, a silent topic can

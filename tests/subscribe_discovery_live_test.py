@@ -198,11 +198,12 @@ def test_a_publisher_that_appears_in_the_window_is_heard(ros, reliable_default, 
         _listed(manager, topic)
     close = _latched_node("/window_map", 0.8)
     try:
-        assert subscribe(manager, "/window_map", duration=3.0)["count"] == 1
+        # Fast DDS now and then needs 3 s to announce a new node; the message limit ends the call early.
+        assert subscribe(manager, "/window_map", duration=12.0, message_limit=1)["count"] == 1
     finally:
         close()
     peer.publish("/window_sensor", qos=BEST_EFFORT, delay=0.8)
-    assert subscribe(manager, "/window_sensor", duration=2.0)["count"] >= 1
+    assert subscribe(manager, "/window_sensor", duration=12.0, message_limit=1)["count"] == 1
 
 
 def test_the_multi_topic_tool_reports_the_wait_per_topic(ros):
