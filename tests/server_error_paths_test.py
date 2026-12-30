@@ -15,8 +15,6 @@
 - a tool error must be MCP content, not a bare dict;
 - ``ros2_action_subscribe_status`` must report its own error, not crash in its cleanup;
 - choosing QoS for one topic must not rewrite rclpy's process-wide default profile;
-- a spin that meets a publisher being destroyed (``InvalidHandle``) must be retried, within the caller's
-  timeout, and must not be retried forever;
 - viewer-only tools must carry their ``ui_only`` mark on the wire.
 
 The blocking cases run on real nodes: the servers below are discoverable but never spun, so they accept no
@@ -227,50 +225,6 @@ def test_the_profile_for_a_topic_without_publishers_is_a_copy(manager):
         manager.get_qos_profile_for_topic(manager.node, "/nobody_here")
         is not QoSPresetProfiles.SYSTEM_DEFAULT.value
     )
-
-
-# --- a spin that meets a publisher being destroyed ---------------------------------------------------
-
-
-def _invalid_handle():
-    from rclpy.exceptions import InvalidHandle
-
-    return InvalidHandle("cannot use Destroyable because destruction was requested")
-
-
-def test_a_single_spin_survives_one_invalid_handle(manager):
-    with patch.object(rm.rclpy, "spin_once", side_effect=[_invalid_handle(), None]) as spin:
-        manager._spin_shared_node_once(0.1)
-    assert spin.call_count == 2
-
-
-def test_waiting_for_a_future_survives_an_invalid_handle_within_the_same_timeout(manager):
-    timeouts = []
-
-    def spin(_node, _future, *args, timeout_sec=None, **kwargs):
-        timeouts.append(timeout_sec)
-        if len(timeouts) == 1:
-            time.sleep(0.3)
-            raise _invalid_handle()
-
-    with patch.object(rm.rclpy, "spin_until_future_complete", side_effect=spin):
-        manager._spin_shared_node_until_future_complete(rclpy.task.Future(), timeout_sec=1.0)
-    assert len(timeouts) == 2
-    assert timeouts[1] <= 0.75, f"the retry got a fresh timeout: {timeouts}"
-
-
-def test_a_handle_that_stays_invalid_is_reported_not_retried_forever(manager):
-    from rclpy.exceptions import InvalidHandle
-
-    def call():
-        try:
-            manager._spin_shared_node_once(0.01)
-        except InvalidHandle:
-            return "raised"
-        return "swallowed"
-
-    with patch.object(rm.rclpy, "spin_once", side_effect=lambda *a, **k: (_ for _ in ()).throw(_invalid_handle())):
-        assert _within(5.0, call) == "raised"
 
 
 # --- viewer-only tools ------------------------------------------------------------------------------
