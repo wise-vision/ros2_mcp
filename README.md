@@ -212,6 +212,17 @@ The server performs a one-time warm-up on the first tool call in container envir
 - `MCP_ROS_DISCOVERY_TIMEOUT_SEC` (default: `5.0`)
 - `MCP_ROS_DISCOVERY_WARMUP=false` to disable
 
+Each `ros2_topic_subscribe` call creates a new subscription to an already listed topic.
+It waits up to `MCP_ROS_DISCOVERY_TIMEOUT_SEC` for a publisher before starting the requested
+`duration`, even outside Docker. Set the timeout to `0` to skip this extra wait. Messages
+received during discovery count toward `message_limit`. With only a count limit, a silent
+topic can still wait indefinitely.
+
+The first response block includes `discovery_wait_s` and `publisher_count` at the end of
+discovery. The count reflects DDS matches on newer ROS 2 releases. Humble reports graph
+visibility, which can precede a match. If the count is unavailable, the tool reports
+`None` and continues receiving messages.
+
 ## 🤖 Prompts
 ### 📘 Want to create a custom prompt? [Check the guide here](docs/CREATE_PROMPT.md)
 
