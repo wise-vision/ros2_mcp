@@ -208,6 +208,8 @@ docker run --rm -p 127.0.0.1:8123:8123 \
 If the first tool call returns an incomplete list of topics/services right after container start, DDS discovery may still be in progress.
 The server performs a one-time warm-up on the first tool call in container environments; tune it via:
 
+- `MCP_ROS_DISCOVERY_DELAY_SEC` (default: `3.5`): the shortest wait. With less, a fresh server can miss a
+  subscriber, and its first message does not reach it.
 - `MCP_ROS_DISCOVERY_STABLE_SEC` (default: `1.0`)
 - `MCP_ROS_DISCOVERY_TIMEOUT_SEC` (default: `5.0`)
 - `MCP_ROS_DISCOVERY_WARMUP=false` to disable

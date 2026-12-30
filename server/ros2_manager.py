@@ -822,7 +822,7 @@ class ROS2Manager:
         - MCP_ROS_DISCOVERY_TIMEOUT_SEC: max wait time (default: 5.0)
         - MCP_ROS_DISCOVERY_STABLE_SEC: required "no changes" window (default: 1.0)
         - MCP_ROS_DISCOVERY_POLL_SEC: polling interval (default: 0.1)
-        - MCP_ROS_DISCOVERY_DELAY_SEC: minimum wait before proceeding (default: 0.0)
+        - MCP_ROS_DISCOVERY_DELAY_SEC: minimum wait before proceeding (default: 3.5)
         """
         if self._discovery_warmed_up:
             return {"status": "already_warmed"}
@@ -841,7 +841,9 @@ class ROS2Manager:
             timeout_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_TIMEOUT_SEC", 5.0), 0.0)
             stable_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_STABLE_SEC", 1.0), 0.0)
             poll_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_POLL_SEC", 0.1), 0.01)
-            delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", 0.0), 0.0)
+            # A graph that was quiet for stable_sec can still be half a graph: Fast DDS repeats its
+            # announcements every 3 s. Fresh servers lost their first message, a stop maybe, that way.
+            delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", min(3.5, timeout_sec)), 0.0)
 
             max_wait_sec = max(timeout_sec, delay_sec)
             if max_wait_sec <= 0.0 and stable_sec <= 0.0:
@@ -1497,6 +1499,7 @@ class _MCPStreamSession:
                 # topic.
                 self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
                 pub.publish(msg_instance)
+                subscribers = int(pub.get_subscription_count())
 
                 # Only now, after the publish, keep the publisher alive until
                 # the reliable subscribers acknowledged the message: a
@@ -1507,7 +1510,12 @@ class _MCPStreamSession:
                 # event loop is free between checks. Cancelling the request
                 # ends the wait; the finally below destroys the publisher.
                 acknowledged = await _wait_for_acknowledgment(pub)
-                result = {"status": "published", "data": data, "acknowledged": acknowledged}
+                result = {
+                    "status": "published",
+                    "data": data,
+                    "acknowledged": acknowledged,
+                    "subscribers": subscribers,
+                }
                 if not acknowledged:
                     result["warning"] = (
                         "The message was published, but not every reliable subscriber "

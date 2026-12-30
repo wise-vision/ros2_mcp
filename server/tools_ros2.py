@@ -417,7 +417,7 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
             duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds and frequency at
             {MAX_PUBLISH_FREQUENCY_HZ:g} Hz.
 
-            A single publish waits (without blocking the server, for at most {PUBLISH_ACK_TIMEOUT_SEC:g} s) until reliable subscribers acknowledged the message and reports "acknowledged": true means "no reliable subscriber is still missing the message", not "somebody received it", and false adds a "warning" while status stays "published".""",
+            A single publish waits (without blocking the server, for at most {PUBLISH_ACK_TIMEOUT_SEC:g} s) until reliable subscribers acknowledged the message and reports "acknowledged": true means "no reliable subscriber is still missing the message", not "somebody received it", and false adds a "warning" while status stays "published". "subscribers" is how many were connected when the message went out: 0 means nobody received it.""",
             inputSchema={
                 "type": "object",
                 "properties": {

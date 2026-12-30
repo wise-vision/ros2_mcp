@@ -103,6 +103,11 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
   The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
   acknowledged in time (the status stays `published`).
+- In containers, the first tool call of a fresh server waits at least 3.5 seconds for ROS 2 discovery (it took 1.1 to
+  4.1 before; `MCP_ROS_DISCOVERY_DELAY_SEC` changes it). With a shorter wait the server sometimes knew only part of
+  the robot, and a first publish did not reach every subscriber.
+- `ros2_topic_publish` reports `subscribers`, how many were connected when a single message went out. `0` means nobody
+  received it.
 - Dependencies with known vulnerabilities are updated: `mcp` 1.30.0 (now the minimum), `certifi` 2026.11.20, and Pillow
   13.0.0 on Python 3.11 and later. Humble (Python 3.10) stays on Pillow 12.3.0: Pillow 13 does not support it.
 - `sensor_msgs/CompressedImage` data is decoded only as JPEG or PNG. Before, whoever published on a topic could make

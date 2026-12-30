@@ -91,7 +91,7 @@
           "name": "MCP_ROS_DISCOVERY_DELAY_SEC",
           "description": "Minimum delay (seconds) before the first tool proceeds (in addition to stability check)",
           "isRequired": false,
-          "value": "0.0"
+          "value": "3.5"
         }
       ]
     }
