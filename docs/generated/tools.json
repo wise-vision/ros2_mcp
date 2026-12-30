@@ -2,8 +2,8 @@
   "provenance": {
     "release": "2610",
     "package_version": "2610",
-    "git_describe": "2610-32-g8e3ab44",
-    "source_sha": "8e3ab44b7ea4b35eef365b353113903b4d8d45dd"
+    "git_describe": "2610-68-g0a588f4",
+    "source_sha": "0a588f41bd5ac715dd90df3e0673b3da53f979fa"
   },
   "tools": [
     {
@@ -641,11 +641,11 @@
     },
     {
       "name": "ros2_topic_subscribe",
-      "description": "Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.\n            Before **every** use of this tool, the agent must call 'ros2_topic_list'\n            to ensure it has the latest available topics",
+      "description": "Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.\n            Publisher discovery can add up to MCP_ROS_DISCOVERY_TIMEOUT_SEC (default 5 seconds).\n            The reply reports discovery_wait_s and publisher_count at the end of discovery\n            (matched, or graph-visible on Humble).\n            Before **every** use of this tool, the agent must call 'ros2_topic_list'\n            to ensure it has the latest available topics",
       "input_schema": {
         "properties": {
           "duration": {
-            "description": "If provided, collects messages for this many seconds.",
+            "description": "If provided, collects messages for this many seconds after discovery.",
             "type": "number"
           },
           "message_limit": {
