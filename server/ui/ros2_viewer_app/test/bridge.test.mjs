@@ -78,3 +78,27 @@ test("top window: a reply from the same window is still accepted", async (t) => 
   await viewer.ready();
   assert.equal(viewer.errorText(), "");
 });
+
+test("a host that offers its own bridge and never answers does not block the viewer", async (t) => {
+  let starts = 0;
+  const viewer = await openViewer(t, {
+    setup: (win) => {
+      const realTimeout = win.setTimeout.bind(win);
+      win.setTimeout = (run, ms) => realTimeout(run, ms === 8000 ? 60 : ms); // the bridge's own limit, sooner
+      win.mcp = {
+        callTool: async ({ name }) => {
+          if (name === "ros2_stream_start") return ++starts === 1 ? new Promise(() => {}) : toolResult({ session_id: "s2" });
+          if (name === "ros2_topic_list")
+            return toolResult([{ topic_name: "/camera", topic_type: "sensor_msgs/msg/Image" }]);
+          return toolResult({ available: false });
+        },
+      };
+    },
+  });
+  await viewer.ready();
+  viewer.click("Start");
+  await settle();
+  assert.equal(viewer.button("Start").disabled, false, "the viewer still waits for the lost start");
+  viewer.click("Start");
+  await waitFor(() => starts === 2, "the second start");
+});

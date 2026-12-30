@@ -621,3 +621,19 @@ test("a topic refresh that lists nothing leaves a running stream alone", async (
   assert.deepEqual(viewer.stopped(), []);
   assert.equal(viewer.button("Stop").disabled, false);
 });
+
+test("a frame that was asked for before Pause does not change the paused view", async (t) => {
+  const viewer = await startedViewer(t, {
+    tools: { ros2_stream_next: () => ({ available: true, seq: 1, data: "AAAA", mimeType: "image/png" }) },
+    hold: ["ros2_stream_next"],
+  });
+  await waitFor(() => viewer.callsTo("ros2_stream_next").length === 1, "the first poll");
+  viewer.click("Pause");
+  await settle();
+  viewer.callsTo("ros2_stream_next")[0].answer();
+  await settle();
+  assert.equal(viewer.win.document.querySelector("img[src^='data:']"), null);
+  viewer.click("Resume");
+  await waitFor(() => viewer.callsTo("ros2_stream_next").length === 2, "the poll after Resume");
+  assert.equal(viewer.callsTo("ros2_stream_next")[1].args.after_seq, 0, "the dropped frame must be asked for again");
+});
