@@ -187,9 +187,11 @@ def _latched_node(topic, delay):
     timer.start()
 
     def close():
+        timer.cancel()
         timer.join()
-        late[0].kill()
-        late[0].wait()
+        for process in late:
+            process.kill()
+            process.wait()
 
     return close
 
@@ -324,4 +326,33 @@ def test_a_connected_publisher_adds_no_noticeable_wait(ros, subscribe):
     _listed(manager, "/live", publishers=1)
     result = subscribe(manager, "/live", duration=0.5)
     assert result["count"] >= 5
+    assert result["discovery_wait_s"] < 1.0
+
+
+@both
+def test_a_publisher_found_in_the_window_is_counted(ros, subscribe, monkeypatch):
+    """The reply must not say "publisher_count=0" next to the message that this publisher sent."""
+    manager, peer = ros
+    monkeypatch.setenv(WAIT_ENV, "0")
+    peer.list_topic("/window_count")
+    _listed(manager, "/window_count")
+    peer.publish("/window_count", delay=0.8)
+    result = subscribe(manager, "/window_count", duration=12.0, message_limit=1)
+    assert (result["count"], result["publisher_count"]) == (1, 1)
+
+
+@both
+def test_a_failing_graph_query_does_not_hold_up_a_connected_subscription(ros, subscribe, monkeypatch):
+    manager, peer = ros
+    if not hasattr(Subscription, "get_publisher_count"):
+        pytest.skip("this distro only has the graph query")
+    peer.node.create_publisher(String, "/no_graph", 10)
+    _listed(manager, "/no_graph", publishers=1)
+
+    def unavailable(self, topic):
+        raise RuntimeError("graph unavailable")
+
+    monkeypatch.setattr(rclpy.node.Node, "count_publishers", unavailable)
+    result = subscribe(manager, "/no_graph", duration=0.2)
+    assert result["publisher_count"] == 1
     assert result["discovery_wait_s"] < 1.0
