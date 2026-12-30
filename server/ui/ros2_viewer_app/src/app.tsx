@@ -755,6 +755,9 @@ function App() {
   const seqRef = useRef(0);
   const pollingRef = useRef(false);
   const modeRef = useRef<Mode>(mode);
+  // The poll loop keeps the callbacks of the render that started it: they read the selection from here.
+  const selectedTopicRef = useRef(selectedTopic);
+  selectedTopicRef.current = selectedTopic;
 
   // Keep modeRef in sync
   useEffect(() => {
@@ -924,13 +927,13 @@ function App() {
 
   const updatePlotFields = useCallback((msg: unknown) => {
     const streamTopic = currentStreamTopicRef.current;
-    if (streamTopic && streamTopic !== selectedTopic) {
+    if (streamTopic && streamTopic !== selectedTopicRef.current) {
       return;
     }
     const paths: string[] = [];
     collectNumericPaths(msg, "", paths, 0);
     mergePlotFields(paths);
-  }, [mergePlotFields, selectedTopic]);
+  }, [mergePlotFields]);
 
   const appendPlotPoints = useCallback((msg: unknown, stamp?: { sec: number; nanosec: number }) => {
     const selected = selectedPathsRef.current;
@@ -1163,7 +1166,7 @@ function App() {
       updateStatus(e, true);
       logLine("Polling failed.");
     }
-  }, [updateStatus, clearStreamState, logLine]);
+  }, [updateStatus, clearStreamState, logLine, updatePlotFields, appendPlotPoints]);
 
   const startPolling = useCallback(() => {
     if (!sessionIdRef.current) return;
