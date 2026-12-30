@@ -945,7 +945,14 @@ class ROS2Manager:
         except Exception as e:
             return {"error": f"Failed to load {ros_type}: {str(e)}"}
 
-    def call_service(self, service_name: str, service_type: str, fields: dict) -> dict:
+    def call_service(
+        self, service_name: str, service_type: str, fields: dict, timeout_sec: float | None = None
+    ) -> dict:
+        if timeout_sec is None:
+            timeout_sec = SERVICE_CALL_TIMEOUT_SEC
+        if not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
+        client = None
         try:
             parts = service_type.split("/")
             if len(parts) == 2:
@@ -965,13 +972,28 @@ class ROS2Manager:
             set_message_fields(request, fields)
 
             future = client.call_async(request)
-            self._spin_shared_node_until_future_complete(future)
+            self._spin_shared_node_until_future_complete(
+                future, timeout_sec=min(timeout_sec, _MAX_SPIN_TIMEOUT_SEC)
+            )
+            if not future.done():
+                return {
+                    "error": (
+                        f"Service '{service_name}' call timed out: no reply within {timeout_sec:g} s. "
+                        "The server may still carry the request out."
+                    )
+                }
             if future.result() is not None:
                 return {"result": str(future.result())}
             else:
                 return {"error": "Service call failed."}
         except Exception as e:
             return {"error": str(e)}
+        finally:
+            if client is not None:
+                try:
+                    self.node.destroy_client(client)
+                except Exception:
+                    pass
 
 
 class _MCPStreamSession:
