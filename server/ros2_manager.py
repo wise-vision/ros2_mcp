@@ -11,7 +11,9 @@
 
 import rclpy
 from rclpy.node import Node
+from contextlib import ExitStack
 import importlib
+import math
 import os
 import threading
 from typing import Any
@@ -31,7 +33,6 @@ from PIL import Image as PILImage
 import base64
 import io
 import time
-from rclpy.task import Future
 from builtin_interfaces.msg import Time, Duration
 from std_msgs.msg import Header
 from sensor_msgs.msg import Image, CompressedImage
@@ -956,9 +957,6 @@ class _MCPStreamSession:
         duration: float | None = None,
         message_limit: int | None = None,
     ) -> dict:
-        import time
-        from rclpy.task import Future
-
         available_topics = self.node.get_topic_names_and_types()
         topic_map = {name: types for name, types in available_topics}
         if topic_name not in topic_map:
@@ -991,33 +989,55 @@ class _MCPStreamSession:
         except Exception as e:
             return {"error": f"Failed to import message type: {str(e)}"}
 
-        tmp_node = Node("mcp_subscribe_tmp")
-        received = []
-        done_future = Future()
-        
-        qos = self.get_qos_profile_for_topic(tmp_node, topic_name)
+        received: list[Any] = []
+        with ExitStack() as cleanup:
+            tmp_node = Node("mcp_subscribe_tmp")
+            cleanup.callback(tmp_node.destroy_node)
+            qos = self.get_qos_profile_for_topic(tmp_node, topic_name)
+            subscription = tmp_node.create_subscription(msg_class, topic_name, received.append, qos)
+            executor = SingleThreadedExecutor(context=tmp_node.context)
+            cleanup.callback(executor.shutdown)
+            executor.add_node(tmp_node)
+            cleanup.callback(executor.remove_node, tmp_node)
 
-        def callback(msg):
-            received.append(msg)
-            if message_limit and len(received) >= message_limit:
-                done_future.set_result(True)
-
-        tmp_node.create_subscription(msg_class, topic_name, callback, qos)
-        executor = SingleThreadedExecutor(context=tmp_node.context)
-        executor.add_node(tmp_node)
-
-        start = time.time()
-        try:
-            while rclpy.ok() and not done_future.done():
-                executor.spin_once(timeout_sec=0.1)
-                if duration and (time.time() - start) >= duration:
+            # Graph warm-up on the server node doesn't wait for this new subscription.
+            # Humble can only count publishers visible in the temporary node's graph.
+            count_matched = getattr(subscription, "get_publisher_count", None)
+            timeout = _parse_env_float("MCP_ROS_DISCOVERY_TIMEOUT_SEC", 5.0)
+            start = time.monotonic()
+            discovery_end = start + (max(0.0, timeout) if math.isfinite(timeout) else 5.0)
+            publisher_count = None
+            while rclpy.ok():
+                try:
+                    publisher_count = (
+                        count_matched() if count_matched is not None
+                        else tmp_node.count_publishers(topic_name)
+                    )
+                except RuntimeError:
+                    # An unavailable count must not prevent delivery.
+                    publisher_count = None
                     break
-        finally:
-            executor.remove_node(tmp_node)
-            executor.shutdown()
-            tmp_node.destroy_node()
+                remaining = discovery_end - time.monotonic()
+                if publisher_count or received or remaining <= 0:
+                    break
+                executor.spin_once(timeout_sec=min(0.1, remaining))
 
-        elapsed = time.time() - start
+            # A callback during discovery counts towards the same message limit.
+            ready = time.monotonic()
+            deadline = ready + duration if duration else None
+            while rclpy.ok() and (not message_limit or len(received) < message_limit):
+                remaining = deadline - time.monotonic() if deadline is not None else 0.1
+                if remaining <= 0:
+                    break
+                executor.spin_once(timeout_sec=min(0.1, remaining))
+
+            result = {
+                "count": len(received),
+                "duration": round(time.monotonic() - start, 2),
+                "discovery_wait_s": round(ready - start, 3),
+                "publisher_count": publisher_count,
+                "publisher_count_source": "matched" if count_matched is not None else "graph",
+            }
 
         if msg_type == "sensor_msgs/msg/Image":
             images = []
@@ -1052,11 +1072,7 @@ class _MCPStreamSession:
                 except Exception as e:
                         images.append({"error": f"Failed to process image: {str(e)}"})
         
-            return {
-                "messages": images,
-                "count": len(received),
-                "duration": round(elapsed, 2),
-            }
+            result["messages"] = images
         elif msg_type == "sensor_msgs/msg/CompressedImage":
             images = []
             for ros_msg in received:
@@ -1080,17 +1096,10 @@ class _MCPStreamSession:
                     images.append(
                         {"error": f"Failed to process compressed image: {str(e)}"}
                     )
-            return {
-                "messages": images,
-                "count": len(received),
-                "duration": round(elapsed, 2),
-            }
+            result["messages"] = images
         else:
-            return {
-                "messages": [self.serialize_msg(msg) for msg in received],
-                "count": len(received),
-                "duration": round(elapsed, 2),
-            }
+            result["messages"] = [self.serialize_msg(msg) for msg in received]
+        return result
 
     def call_get_messages_service_any(self, params: dict) -> dict:
         service_type = get_service("lora_msgs/srv/GetMessages")

@@ -46,6 +46,8 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   image), so every distro builds and picks up current base-image updates.
 
 ### Fixed
+- `ros2_topic_subscribe` now gives a new subscription time to discover publishers before its
+  receive window starts and reports the discovery wait and publisher count (#71).
 - Same-host robots: topics were discovered but no messages arrived (Fast DDS shared memory can't cross the
   container's IPC namespace). Images now set `FASTDDS_BUILTIN_TRANSPORTS=UDPv4`. `RMW_FASTRTPS_USE_SHM` had no effect
   and is removed.
