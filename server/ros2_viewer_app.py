@@ -95,25 +95,34 @@ def _stored_config_count() -> int:
     return len(_VIEWER_CONFIGS)
 
 
-def get_viewer_html(config: dict | None = None) -> str:
-    if config:
-        _set_last_viewer_config(config)
-    html = _read_viewer_html()
-    if not config:
-        return html
+def _render_viewer_html(config: dict) -> str | None:
+    """The app page with ``config`` inlined; None if the config is not JSON."""
     try:
         payload = json.dumps(config, separators=(",", ":")).translate(_SCRIPT_SAFE)
     except TypeError:
-        return html
+        return None
+    html = _read_viewer_html()
     snippet = f"<script>window.__ROS2_VIEWER_CONFIG__={payload};</script>"
     idx = html.find("<script")
     if idx == -1:
         return html + snippet
     return html[:idx] + snippet + html[idx:]
 
+
+def get_viewer_html(config: dict | None = None) -> str:
+    """The app page; a given config is inlined and remembered for this session."""
+    html = _render_viewer_html(config) if config else None
+    if html is None:
+        return _read_viewer_html()
+    _set_last_viewer_config(config)
+    return html
+
+
 def get_viewer_html_with_last_config() -> str:
+    # Renders only. Storing the config again could undo a newer one: this runs on the
+    # event loop while ros2_viewer_app runs in a worker thread.
     config = get_last_viewer_config()
-    return get_viewer_html(config) if config else _read_viewer_html()
+    return (_render_viewer_html(config) if config else None) or _read_viewer_html()
 
 
 ROS2_VIEWER_APP_HTML = _read_viewer_html()
