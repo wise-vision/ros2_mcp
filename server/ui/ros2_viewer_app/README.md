@@ -16,3 +16,7 @@ is the runtime artifact returned by the `ros2_viewer_app` tool.
 
 This regenerates `index.html` from `index.template.html` + bundled JS.
 
+## Tests
+`npm test` runs the real app in jsdom against a fake MCP host (node's built-in test runner).
+`npm run typecheck` checks the types.
+

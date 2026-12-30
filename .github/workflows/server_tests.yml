@@ -101,6 +101,11 @@ jobs:
         npm ci
         npm run build
 
+    - name: Test ROS 2 Viewer UI
+      run: |
+        cd server/ui/ros2_viewer_app
+        npm test
+
     - name: Run tests
       run: |
         # shellcheck disable=SC1090,SC1091  # provided by the ros:<distro> container

@@ -87,6 +87,13 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
   The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
   acknowledged in time (the status stays `published`).
+- The ROS 2 Viewer App no longer leaves stream sessions running on the server:
+  - a double click on **Start**, or auto-start plus a click, creates one session instead of two;
+  - the live session is stopped when the viewer is closed or its page is left. This is best-effort: a host that
+    removes the app's frame at once may not pass the request on.
+- The ROS 2 Viewer App collects plot fields from the streamed messages (they were all discarded), and a view
+  switched while a stream was starting now restarts the stream in the new view.
+- The ROS 2 Viewer App accepts tool replies only from its host window, no longer from any window that posts one.
 
 ## 2610 (2026-09-29)
 
