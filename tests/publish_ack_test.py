@@ -499,6 +499,7 @@ def test_single_publish_with_a_real_subscriber_is_acknowledged_and_received(ros)
 
     assert result["status"] == "published"
     assert result["acknowledged"] is True
+    assert result["subscribers"] == 1
     assert "warning" not in result
     assert listener.received == ["stop-now"]
 
@@ -537,5 +538,6 @@ def test_single_publish_without_a_subscriber_returns_promptly_and_acknowledged(r
 
     assert result["status"] == "published"
     assert result["acknowledged"] is True
+    assert result["subscribers"] == 0, "the caller must see that nobody listens"
     assert "warning" not in result
     assert seconds < 0.5, f"a publish nobody listens to took {seconds:.2f}s"
