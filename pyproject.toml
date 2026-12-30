@@ -5,7 +5,7 @@ build-backend = "hatchling.build"
 [project]
 name = "mcp_server_ros_2"
 version = "2612"
-description = "ROS2 MCP: open-source MCP server for ROS 2 (Humble, Jazzy)"
+description = "ROS2 MCP: open-source MCP server for ROS 2 (Humble, Jazzy, Lyrical)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MPL-2.0"

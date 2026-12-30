@@ -264,6 +264,51 @@ def test_the_stop_is_the_last_message_a_best_effort_subscriber_gets(robot):
     assert took < 1.0
 
 
+def test_a_drive_asked_for_after_a_stop_starts_after_it(robot):
+    """The stop pauses before its message goes out. A newer drive must not slip in front of it."""
+
+    async def scenario():
+        stop = asyncio.create_task(_publish(0.0))
+        await asyncio.sleep(0.02)
+        drive = asyncio.create_task(_publish(2.0, frequency=50, duration=0.5))
+        return await stop, await drive
+
+    asyncio.run(scenario())
+    time.sleep(0.5)
+    received = robot()
+    assert received.count(0.0) == 1 and received[0] == 0.0, received
+    assert set(received[1:]) == {2.0}
+
+
+def test_a_best_effort_publisher_lives_before_and_after_its_message(robot, monkeypatch):
+    """The loss is rare and depends on the machine, so the pauses are checked as well."""
+    node = tools_ros2.get_ros().node
+    times = {}
+    create, destroy = node.create_publisher, node.destroy_publisher
+
+    def recording_create(*args, **kwargs):
+        publisher = create(*args, **kwargs)
+        send = publisher.publish
+
+        def recording_send(message):
+            times["sent"] = time.monotonic()
+            send(message)
+
+        publisher.publish = recording_send
+        times["created"] = time.monotonic()
+        return publisher
+
+    def recording_destroy(publisher):
+        times["destroyed"] = time.monotonic()
+        return destroy(publisher)
+
+    monkeypatch.setattr(node, "create_publisher", recording_create)
+    monkeypatch.setattr(node, "destroy_publisher", recording_destroy)
+    asyncio.run(_publish(1.0))
+    assert times["sent"] - times["created"] >= 0.09
+    assert times["destroyed"] - times["sent"] >= 0.09
+
+
 # --- numbers ----------------------------------------------------------------------------------------
 
 
