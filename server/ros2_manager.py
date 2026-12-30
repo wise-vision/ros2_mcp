@@ -42,6 +42,7 @@ from rclpy.qos import QoSReliabilityPolicy
 from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
+from .image_decode import open_compressed_image
 from .timed_publish import (
     PUBLISH_ACK_TIMEOUT_SEC,
     wait_until_acknowledged,
@@ -211,7 +212,7 @@ class ROS2Manager:
                 }
 
             try:
-                pil_img = PILImage.open(io.BytesIO(bytes(data)))
+                pil_img = open_compressed_image(data)
                 if pil_img.mode not in ("RGB", "RGBA", "L"):
                     pil_img = pil_img.convert("RGB")
             except Exception as e:
@@ -1116,7 +1117,7 @@ class _MCPStreamSession:
             images = []
             for ros_msg in received:
                 try:
-                    pil_img = PILImage.open(io.BytesIO(ros_msg.data))
+                    pil_img = open_compressed_image(ros_msg.data)
                     if pil_img.mode not in ("RGB", "RGBA"):
                         pil_img = pil_img.convert("RGB")
 

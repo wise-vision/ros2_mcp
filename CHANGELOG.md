@@ -87,6 +87,9 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
   The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
   acknowledged in time (the status stays `published`).
+- `sensor_msgs/CompressedImage` data is decoded only as JPEG or PNG. Before, whoever published on a topic could make
+  the server run any image decoder Pillow has. Other formats (`compressed_image_transport`'s `tiff` included) now
+  return an error that names the accepted formats.
 
 ## 2610 (2026-09-29)
 
