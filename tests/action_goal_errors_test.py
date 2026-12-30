@@ -14,6 +14,8 @@ The failures are injected above rclpy's spinning (in the send and in the request
 server is a real one, so the cancels are real too.
 """
 
+import subprocess
+import sys
 import threading
 import time
 
@@ -211,3 +213,154 @@ def test_a_cancel_that_is_never_answered_is_not_confirmed(manager):
 
     assert "not confirmed" in response["error"], response
     assert "may still be cancelled later" in response["error"], response
+
+
+# --- remapped actions ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def remapped():
+    """The server started with ``--ros-args -r /aliased:=/goal_errors_real``. An action client follows the remapping;
+    a plain client or subscription on "/aliased/_action/..." does not."""
+    if rclpy.ok():
+        rclpy.shutdown()
+    rclpy.init(args=["--ros-args", "-r", "/aliased:=/goal_errors_real"])
+    m = ROS2Manager()
+    m._discovery_warmed_up = True
+    action = _Server("/goal_errors_real", CancelResponse.ACCEPT)
+    yield m, action
+    action.close()
+    rclpy.shutdown()
+
+
+def test_a_result_timeout_cancels_a_remapped_goal(remapped):
+    manager, action = remapped
+    response = manager.send_action_goal("/aliased", ACTION_TYPE, {"order": 3}, wait_for_result=True, timeout_sec=0.5)
+    assert response["cancel_confirmed"] is True, response
+    _wait_for(lambda: action.cancelled == [response["goal_id"]], "the server cancelled the goal")
+
+
+def test_the_other_action_tools_follow_the_remapping_too(remapped):
+    manager, action = remapped
+    goal_id = manager.send_action_goal("/aliased", ACTION_TYPE, {"order": 3})["goal_id"]
+    frames = manager.action_subscribe_status("/aliased", duration_sec=3.0, max_messages=1)["frames"]
+    assert goal_id in {st["goal_id"] for frame in frames for st in frame["statuses"]}, frames
+    cancel = manager.cancel_action_goal(manager.node, "/aliased", goal_id)
+    assert cancel.get("return_code") == 0, cancel
+    result = manager.action_request_result("/aliased", ACTION_TYPE, goal_id, timeout_sec=5.0)
+    assert result.get("status") == "CANCELED", result
+
+
+# --- waits that cannot work, results that are none ---------------------------------------------------
+
+
+@pytest.mark.parametrize("bad", [-1.0, 0.0, float("nan"), float("inf")])
+def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent(manager, server, bad):
+    """rclpy waits forever on a negative timeout, and fails on NaN only after the goal has been accepted."""
+    box: dict = {}
+
+    def calls():
+        box["send"] = manager.send_action_goal(
+            server.name, ACTION_TYPE, {"order": 3}, wait_for_result=True, timeout_sec=bad
+        )
+        box["cancel"] = manager.cancel_action_goal(manager.node, server.name, "0" * 32, wait_timeout_sec=bad)
+        box["result"] = manager.action_request_result(server.name, ACTION_TYPE, "0" * 32, timeout_sec=bad)
+
+    thread = threading.Thread(target=calls, daemon=True)
+    thread.start()
+    thread.join(8.0)
+    assert set(box) == {"send", "cancel", "result"}, f"a call hangs after {list(box)}"
+    assert all("positive finite number" in answer.get("error", "") for answer in box.values()), box
+    assert server.accepted == []
+
+
+def test_an_empty_result_is_an_error_and_cancels_the_goal(manager, server, monkeypatch):
+    def nothing(self):
+        future = rclpy.task.Future()
+        future.set_result(None)
+        return future
+
+    monkeypatch.setattr(ClientGoalHandle, "get_result_async", nothing)
+    response = manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3}, wait_for_result=True)
+    assert "may be running" in response.get("error", ""), response
+    assert response["cancel_confirmed"] is True, response
+
+
+# --- first use from several threads -------------------------------------------------------------------
+
+FIRST_USE_PEER = """
+import rclpy
+from rclpy.action import ActionServer
+from example_interfaces.action import Fibonacci
+from std_srvs.srv import Trigger
+rclpy.init()
+node = rclpy.create_node("first_use_peer")
+
+def run(handle):
+    handle.succeed()
+    return Fibonacci.Result()
+
+def reply(_req, res):
+    res.message = "pong"
+    return res
+
+server = ActionServer(node, Fibonacci, "/first_use", run)
+node.create_service(Trigger, "/first_use_service", reply)
+rclpy.spin(node)
+"""
+
+FIRST_USE = """
+import sys, threading, time
+import rclpy
+from example_interfaces.action import _fibonacci
+from std_srvs.srv import _trigger
+from server.ros2_manager import ROS2Manager
+
+def slow_down(metaclass):  # makes the gap in the generated code wide enough to hit it every time
+    load = metaclass.__import_type_support__
+    def slow(cls):
+        time.sleep(0.5)
+        load()
+    metaclass.__import_type_support__ = classmethod(slow)
+
+slow_down(_fibonacci.Metaclass_Fibonacci_SendGoal)
+slow_down(_trigger.Metaclass_Trigger_Request)
+rclpy.init()
+manager = ROS2Manager()
+deadline = time.monotonic() + 20
+while "/first_use_service" not in dict(manager.node.get_service_names_and_types()):
+    assert time.monotonic() < deadline
+    time.sleep(0.05)
+bad = []
+
+def goal():
+    out = manager.send_action_goal("/first_use", "example_interfaces/action/Fibonacci", {"order": 1})
+    if out.get("accepted") is not True:
+        bad.append(out)
+
+def call():
+    out = manager.call_service("/first_use_service", "std_srvs/srv/Trigger", {}, timeout_sec=5.0)
+    if "pong" not in out.get("result", ""):
+        bad.append(out)
+
+threads = []
+for target in (goal, goal, goal, call, call, call):
+    threads.append(threading.Thread(target=target))
+    threads[-1].start()
+    time.sleep(0.1)
+for thread in threads:
+    thread.join()
+print("BAD" if bad else "GOOD", bad)
+"""
+
+
+def test_the_first_use_of_a_type_from_several_threads():
+    """Generated classes load their C type support on first use, outer class first: a second thread could use a half
+    loaded one, and the error then claimed that a goal was sent."""
+    peer = subprocess.Popen([sys.executable, "-c", FIRST_USE_PEER])
+    try:
+        out = subprocess.run([sys.executable, "-c", FIRST_USE], capture_output=True, text=True, timeout=90)
+    finally:
+        peer.kill()
+        peer.wait()
+    assert "GOOD" in out.stdout, out.stdout[-1500:] + out.stderr[-1500:]

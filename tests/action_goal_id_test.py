@@ -220,7 +220,7 @@ rclpy.spin(node)
 
 
 def test_service_calls_survive_publishers_that_come_and_go(manager):
-    """Publishers are created and destroyed on the event loop while calls run. The peer is a process of its own, as
+    """Publishers are created and destroyed on the event loop while three threads call. The peer is a process of its own, as
     a robot is, and the loop pauses 2 ms: without a pause Fast DDS itself drops service replies now and then.
     That the server's node cannot be locked by this is pinned by the test above; this one is the whole path."""
     import asyncio
@@ -230,16 +230,21 @@ def test_service_calls_survive_publishers_that_come_and_go(manager):
     peer = subprocess.Popen([sys.executable, "-c", PONG_NODE])
     results, publishes = [], []
 
+    def calls():
+        # Until enough has overlapped, however fast this machine is.
+        end = time.monotonic() + 60
+        mine = []
+        while (len(mine) < 100 or len(publishes) < 100) and time.monotonic() < end:
+            mine.append(manager.call_service("/pong", "std_srvs/srv/Trigger", {}, timeout_sec=5.0))
+        results.extend(mine)
+
     async def storm():
-        calls = asyncio.create_task(
-            asyncio.to_thread(
-                lambda: [manager.call_service("/pong", "std_srvs/srv/Trigger", {}, timeout_sec=5.0) for _ in range(200)]
-            )
-        )
-        while not calls.done():
+        workers = [asyncio.create_task(asyncio.to_thread(calls)) for _ in range(3)]
+        while not all(worker.done() for worker in workers):
             publishes.append(await manager.publish_to_topic("/storm", "std_msgs/msg/String", {"data": "x"}))
             await asyncio.sleep(0.002)
-        results.extend(await calls)
+        for worker in workers:
+            await worker
 
     try:
         deadline = time.monotonic() + 15
@@ -250,7 +255,7 @@ def test_service_calls_survive_publishers_that_come_and_go(manager):
     finally:
         peer.kill()
         peer.wait()
-    assert len(publishes) > 60, "no storm, this proves nothing"
+    assert len(results) >= 300 and len(publishes) >= 100
     assert all(p.get("status") == "published" for p in publishes), publishes[:3]
     lost = [r for r in results if "pong" not in r.get("result", "")]
-    assert len(results) == 200 and not lost, lost
+    assert not lost, lost
