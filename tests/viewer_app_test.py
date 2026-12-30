@@ -173,8 +173,9 @@ def test_two_real_mcp_sessions_keep_their_own_viewer_config():
     """Same property as above, through the SDK's own request dispatch and the
     to_thread hop, instead of a hand-set request context."""
 
+    srv = _viewer_server()  # outlives its sessions, like the real server
+
     async def scenario():
-        srv = _viewer_server()
         async with create_connected_server_and_client_session(srv) as a:
             async with create_connected_server_and_client_session(srv) as b:
                 await a.call_tool("ros2_viewer_app", {"topic_name": "/a/cam"})
