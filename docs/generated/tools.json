@@ -2,8 +2,8 @@
   "provenance": {
     "release": "2610",
     "package_version": "2610",
-    "git_describe": "2610-32-g8e3ab44",
-    "source_sha": "8e3ab44b7ea4b35eef365b353113903b4d8d45dd"
+    "git_describe": "2610-71-g9c671db",
+    "source_sha": "9c671db080fcaadf74de666a21ea3aa1a9c27f7e"
   },
   "tools": [
     {
@@ -416,6 +416,11 @@
           "service_type": {
             "description": "Full ROS 2 service type, before pass, check service type using tool ros2_service_list",
             "type": "string"
+          },
+          "timeout_sec": {
+            "default": 30.0,
+            "description": "Seconds to wait for the service's reply, a positive number (default 30). After a timeout the service may still carry the request out.",
+            "type": "number"
           }
         },
         "required": [

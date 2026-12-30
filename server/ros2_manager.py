@@ -12,6 +12,8 @@
 import rclpy
 from rclpy.node import Node
 import importlib
+import math
+import numbers
 import os
 import threading
 from typing import Any
@@ -31,6 +33,7 @@ from PIL import Image as PILImage
 import base64
 import io
 import time
+import uuid
 from rclpy.task import Future
 from builtin_interfaces.msg import Time, Duration
 from std_msgs.msg import Header
@@ -53,6 +56,13 @@ from .timed_publish import (
 
 QOS_DEPTH = 1_000
 SUBCRIPTION_DURATION_TIME = 5.0
+# How long call_service waits for the reply, and send_action_goal for the goal response.
+SERVICE_CALL_TIMEOUT_SEC = 30.0
+GOAL_RESPONSE_TIMEOUT_SEC = 10.0
+# Longest wait handed to rclpy: its nanosecond clock overflows at about 9.2e9 s.
+_MAX_SPIN_TIMEOUT_SEC = 1e9
+# How often a spin is retried after InvalidHandle before the error is raised.
+SPIN_INVALID_HANDLE_RETRIES = 3
 GOAL_STATUS = {
     -1: "NOT_ACCEPTED",
     0: "UNKNOWN",
@@ -109,6 +119,57 @@ def _is_container_environment() -> bool:
         return False
 
 
+def _is_positive_finite(value) -> bool:
+    """Whether ``value`` is a number (not a bool) greater than 0 and below infinity."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool) and 0 < value < math.inf
+
+
+def _invalid_handle_errors() -> tuple:
+    # Imported here, not at module level: see _wait_for_acknowledgment.
+    try:
+        from rclpy.exceptions import InvalidHandle
+    except ImportError:
+        return ()
+    return (InvalidHandle,)
+
+
+def _spin_retrying_invalid_handle(spin, timeout_sec):
+    """Run ``spin(timeout)``, and again if it raises ``InvalidHandle``: rclpy
+    does that when a publisher is destroyed (on the event loop) while the
+    executor is collecting its entities. A retry only gets the time that is
+    left of ``timeout_sec`` (None or negative: no limit, as in rclpy)."""
+    deadline = None
+    if timeout_sec is not None and timeout_sec >= 0:
+        deadline = time.monotonic() + timeout_sec
+    remaining = timeout_sec
+    for _ in range(SPIN_INVALID_HANDLE_RETRIES):
+        try:
+            return spin(remaining)
+        except _invalid_handle_errors():
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise
+    return spin(remaining)
+
+
+def _fresh_default_qos() -> QoSProfile:
+    """A copy of SYSTEM_DEFAULT that the caller may change: the preset itself is
+    one object shared by the whole process."""
+    base = QoSPresetProfiles.SYSTEM_DEFAULT.value
+    return QoSProfile(
+        depth=base.depth,
+        reliability=base.reliability,
+        durability=base.durability,
+        history=base.history,
+        deadline=base.deadline,
+        lifespan=base.lifespan,
+        liveliness=base.liveliness,
+        liveliness_lease_duration=base.liveliness_lease_duration,
+        avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
+    )
+
+
 async def _wait_for_acknowledgment(pub) -> bool:
     """Whether every matched reliable subscription acknowledged what ``pub``
     published within ``PUBLISH_ACK_TIMEOUT_SEC``, checked without blocking the
@@ -158,15 +219,21 @@ class ROS2Manager:
         executor. See ROS2Manager.__init__."""
         with self._node_spin_lock:
             node = self.node if node is None else node
-            if timeout_sec is None:
-                return rclpy.spin_until_future_complete(node, future)
-            return rclpy.spin_until_future_complete(node, future, timeout_sec=timeout_sec)
+
+            def spin(remaining):
+                if remaining is None:
+                    return rclpy.spin_until_future_complete(node, future)
+                return rclpy.spin_until_future_complete(node, future, timeout_sec=remaining)
+
+            return _spin_retrying_invalid_handle(spin, timeout_sec)
 
     def _spin_shared_node_once(self, timeout_sec: float):
         """Spin the shared node once on rclpy's global executor, serialized by
         ``_node_spin_lock``. See ROS2Manager.__init__."""
         with self._node_spin_lock:
-            return rclpy.spin_once(self.node, timeout_sec=timeout_sec)
+            return _spin_retrying_invalid_handle(
+                lambda remaining: rclpy.spin_once(self.node, timeout_sec=remaining), timeout_sec
+            )
 
     def _get_topic_type(self, topic_name: str) -> str | None:
         try:
@@ -699,7 +766,7 @@ class ROS2Manager:
 
     def get_qos_profile_for_topic(self, node, topic_name: str):
 
-        qos_profile = QoSPresetProfiles.SYSTEM_DEFAULT.value
+        qos_profile = _fresh_default_qos()
         reliability_reliable_endpoints_count = 0
         durability_transient_local_endpoints_count = 0
 
@@ -744,18 +811,7 @@ class ROS2Manager:
 
     def get_qos_for_publisher_topic(self, node, topic_name: str) -> QoSProfile:
 
-        base = QoSPresetProfiles.SYSTEM_DEFAULT.value
-        qos = QoSProfile(
-            depth=base.depth,
-            reliability=base.reliability,
-            durability=base.durability,
-            history=base.history,
-            deadline=base.deadline,
-            lifespan=base.lifespan,
-            liveliness=base.liveliness,
-            liveliness_lease_duration=base.liveliness_lease_duration,
-            avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
-        )
+        qos = _fresh_default_qos()
 
         subs_info = node.get_subscriptions_info_by_topic(topic_name)
         if not subs_info:
@@ -890,7 +946,14 @@ class ROS2Manager:
         except Exception as e:
             return {"error": f"Failed to load {ros_type}: {str(e)}"}
 
-    def call_service(self, service_name: str, service_type: str, fields: dict) -> dict:
+    def call_service(
+        self, service_name: str, service_type: str, fields: dict, timeout_sec: float | None = None
+    ) -> dict:
+        if timeout_sec is None:
+            timeout_sec = SERVICE_CALL_TIMEOUT_SEC
+        if not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
+        client = None
         try:
             parts = service_type.split("/")
             if len(parts) == 2:
@@ -910,13 +973,28 @@ class ROS2Manager:
             set_message_fields(request, fields)
 
             future = client.call_async(request)
-            self._spin_shared_node_until_future_complete(future)
+            self._spin_shared_node_until_future_complete(
+                future, timeout_sec=min(timeout_sec, _MAX_SPIN_TIMEOUT_SEC)
+            )
+            if not future.done():
+                return {
+                    "error": (
+                        f"Service '{service_name}' call timed out: no reply within {timeout_sec:g} s. "
+                        "The server may still carry the request out."
+                    )
+                }
             if future.result() is not None:
                 return {"result": str(future.result())}
             else:
                 return {"error": "Service call failed."}
         except Exception as e:
             return {"error": str(e)}
+        finally:
+            if client is not None:
+                try:
+                    self.node.destroy_client(client)
+                except Exception:
+                    pass
 
 
 class _MCPStreamSession:
@@ -1409,25 +1487,29 @@ class _MCPStreamSession:
             goal_msg = action_cls.Goal()
             set_message_fields(goal_msg, goal_fields)
 
-            send_future = client.send_goal_async(goal_msg)
-            self._spin_shared_node_until_future_complete(send_future)
+            # The goal id is chosen here so that it can be reported even if the
+            # server never answers. Imported here: see _wait_for_acknowledgment.
+            from unique_identifier_msgs.msg import UUID
+
+            goal_uuid = uuid.uuid4()
+            send_future = client.send_goal_async(goal_msg, goal_uuid=UUID(uuid=list(goal_uuid.bytes)))
+            self._spin_shared_node_until_future_complete(send_future, timeout_sec=GOAL_RESPONSE_TIMEOUT_SEC)
+            if not send_future.done():
+                # Not a rejection: the request is out and the robot may still act on it.
+                return {
+                    "error": (
+                        f"Goal request to action server '{action_name}' timed out: no answer within "
+                        f"{GOAL_RESPONSE_TIMEOUT_SEC:g} s. The goal may still be accepted and carried out; "
+                        f"it can be cancelled with goal_id {goal_uuid.hex}."
+                    ),
+                    "goal_id": goal_uuid.hex,
+                }
 
             goal_handle = send_future.result()
             if goal_handle is None:
                 return {"error": "Failed to send goal (no goal handle returned)."}
 
             accepted = bool(goal_handle.accepted)
-
-            goal_id_hex = None
-            try:
-                uuid_bytes = getattr(
-                    getattr(goal_handle, "goal_id", None), "uuid", None
-                )
-                if uuid_bytes:
-                    goal_id_hex = "".join(f"{b:02x}" for b in uuid_bytes)
-            except Exception:
-                # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                pass
 
             send_goal_stamp = None
             try:
@@ -1443,7 +1525,7 @@ class _MCPStreamSession:
 
             response = {
                 "accepted": accepted,
-                "goal_id": goal_id_hex,
+                "goal_id": goal_uuid.hex,
                 "send_goal_stamp": send_goal_stamp,
                 "waited": False,
                 "result_timeout_sec": None,
@@ -1724,7 +1806,10 @@ class _MCPStreamSession:
             }
 
             tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            try:
+                qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            finally:
+                tmp_node.destroy_node()
 
             def _cb(msg):
                 try:
@@ -1787,6 +1872,7 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
+        sub = None
         try:
             from action_msgs.msg import GoalStatusArray
 
@@ -1802,7 +1888,10 @@ class _MCPStreamSession:
             }
 
             tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            try:
+                qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            finally:
+                tmp_node.destroy_node()
 
             def _cb(msg: "GoalStatusArray"):
                 try:
@@ -1884,6 +1973,7 @@ for _name in (
     "cancel_timed_publish",
     "shutdown",
     "send_action_goal",
+    "_hex_to_uuid_bytes",
     "cancel_action_goal",
     "action_request_result",
     "action_subscribe_feedback",

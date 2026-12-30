@@ -58,6 +58,10 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   (DNS rebinding) and call its tools. It also no longer runs in Starlette debug mode, which sent Python tracebacks
   to HTTP callers, no longer logs an exception each time an SSE client disconnects, and prints the same
   no-authentication warning as Streamable HTTP on a non-loopback bind.
+- The ROS 2 Viewer App escapes `<`, `>` and `&` in the config it writes into its inline script, so a topic name
+  or plot field containing `</script>` can no longer end that script and inject markup into the viewer. The last
+  viewer config is now kept per MCP session: over Streamable HTTP or SSE, one client no longer receives the config
+  another client set when it opens `ui://ros2-viewer/app` or calls `ros2_viewer_config`.
 - `ros2_topic_publish` no longer creates a ROS node for every publish (a stop message included). It created
   and destroyed a temporary node only to read the QoS of the topic's subscribers, blocking the event loop while
   it did. It now asks the server's own node, with the same answer (400 of 400 comparisons). Measured on a loaded
@@ -93,6 +97,21 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
   The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
   acknowledged in time (the status stays `published`).
+- `ros2_cancel_action_goal` with a goal id failed on every call (`'ROS2Manager' object has no attribute
+  '_hex_to_uuid_bytes'`).
+- `ros2_send_action_goal` answered `"goal_id": null` for accepted goals, so they could not be cancelled.
+- `ros2_service_call` no longer waits forever for a reply. It gives up after 30 seconds, or after the new optional
+  `timeout_sec`, with an error that says the server may still carry the request out.
+- `ros2_send_action_goal` no longer waits forever for an action server that does not answer the goal request. After
+  10 seconds it returns an error with the `goal_id`: the goal may still be accepted, and can be cancelled with that id.
+- `ros2_service_call` with an unknown service or service type returns a proper MCP error message.
+- `ros2_action_subscribe_status` reports its own error instead of failing on an unbound variable, and it and
+  `ros2_action_subscribe_feedback` no longer leave a temporary ROS node behind on every call.
+- Choosing QoS for one topic no longer changes the default QoS profile that later publishers and subscriptions start
+  from.
+- A tool that spins the server's node no longer fails with `InvalidHandle` when a publisher is destroyed at that
+  moment; the spin is retried within the same timeout.
+- The viewer-only tools now reach the client with their `ui_only` mark in `_meta`.
 - The ROS 2 Viewer App no longer leaves stream sessions running on the server:
   - a double click on **Start**, or auto-start plus a click, creates one session instead of two;
   - the live session is stopped when the viewer is closed or its page is left. This is best-effort: a host that

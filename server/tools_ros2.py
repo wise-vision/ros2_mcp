@@ -141,6 +141,15 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
                         "description": "Whether to call the service even if some fields are missing",
                         "default": False,
                     },
+                    "timeout_sec": {
+                        "type": "number",
+                        "description": (
+                            "Seconds to wait for the service's reply, a positive number "
+                            f"(default {ros2_manager.SERVICE_CALL_TIMEOUT_SEC:g}). "
+                            "After a timeout the service may still carry the request out."
+                        ),
+                        "default": ros2_manager.SERVICE_CALL_TIMEOUT_SEC,
+                    },
                 },
                 "required": ["service_name", "service_type", "fields"],
             },
@@ -157,11 +166,13 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
         # Check if service exists
         available_services = [srv["service_name"] for srv in ros.list_services()]
         if service_name not in available_services:
-            return {"error": f"Service '{service_name}' is not available."}
+            error = {"error": f"Service '{service_name}' is not available."}
+            return [TextContent(type="text", text=json.dumps(error, indent=2))]
         # Get required fields
         required_fields = ros.get_request_fields(service_type)
         if "error" in required_fields:
-            return {"error": required_fields["error"]}
+            error = {"error": required_fields["error"]}
+            return [TextContent(type="text", text=json.dumps(error, indent=2))]
 
         missing_fields = [key for key in required_fields if key not in fields]
 
@@ -169,7 +180,7 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
             message = f"You're missing fields: {missing_fields}. "
             message += "Would you like to call the service anyway (set 'force_call' = true) or add more inputs?"
             return [TextContent(type="text", text=json.dumps(message, indent=2))]
-        response = ros.call_service(service_name, service_type, fields)
+        response = ros.call_service(service_name, service_type, fields, timeout_sec=args.get("timeout_sec"))
 
         return [TextContent(type="text", text=json.dumps(response, indent=2))]
 
