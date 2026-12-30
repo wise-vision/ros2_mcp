@@ -299,6 +299,8 @@ def _private_node(server_node):
         start_parameter_services=False,
         enable_rosout=False,
         use_global_arguments=False,
+        # The one name rclpy subscribes to by itself, for use_sim_time.
+        cli_args=["--ros-args", "-r", "/clock:=" + server_node.resolve_topic_name("/clock")],
         parameter_overrides=[
             # Nobody asks a node that lives for one call for its types either (Jazzy and later).
             Parameter("start_type_description_service", value=False),
@@ -1919,7 +1921,7 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
+        if isinstance(duration_sec, bool) or not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
             return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             parts = (action_type or "").split("/")
@@ -2001,7 +2003,7 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
+        if isinstance(duration_sec, bool) or not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
             return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             from action_msgs.msg import GoalStatusArray
