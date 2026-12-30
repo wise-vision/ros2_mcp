@@ -7,7 +7,7 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-from .tools_ros2 import get_ros
+from .tools_ros2 import SUBSCRIBE_DISCOVERY_NOTE, format_discovery, get_ros
 from .ros2_manager_extended import ExtendedROS2Manager, TopicSubscriptionConfig
 
 from collections.abc import Sequence
@@ -46,7 +46,10 @@ class SubscribeMultipleTopicsTool(ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="Subscribe to multiple ROS 2 topics at once and return received messages.",
+            description=(
+                "Subscribe to multiple ROS 2 topics at once and return received messages. "
+                "Topics wait in parallel, each with its own receive window. " + SUBSCRIBE_DISCOVERY_NOTE
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -102,11 +105,10 @@ class SubscribeMultipleTopicsTool(ToolHandler):
                 continue
 
             count = topic_data.get("count", 0)
-            outputs.append(
-                TextContent(
-                    type="text", text=f"[{topic_name}] {count} messages received."
-                )
-            )
+            summary = f"[{topic_name}] {count} messages received."
+            if "discovery_wait_s" in topic_data:
+                summary += format_discovery(topic_data)
+            outputs.append(TextContent(type="text", text=summary))
 
             messages = topic_data.get("messages", [])
             for i, msg in enumerate(messages):

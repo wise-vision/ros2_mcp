@@ -212,6 +212,27 @@ The server performs a one-time warm-up on the first tool call in container envir
 - `MCP_ROS_DISCOVERY_TIMEOUT_SEC` (default: `5.0`)
 - `MCP_ROS_DISCOVERY_WARMUP=false` to disable
 
+## 📡 Subscribe discovery wait
+
+Each `ros2_topic_subscribe` and `ros2_subscribe_multiple_topics` call creates a new subscription to an
+already listed topic, and that subscription has to find the publisher before the requested `duration`
+starts, inside and outside Docker.
+
+- `MCP_ROS_SUBSCRIBE_DISCOVERY_SEC` (default: `5.0`, `0` = no wait): the longest a new subscription waits.
+  It is separate from the warm-up's `MCP_ROS_DISCOVERY_TIMEOUT_SEC`.
+- If no publisher is visible yet, the server waits for one. The first publisher that appears during the wait or
+  the window is matched with its own QoS (best effort, latched).
+- Humble cannot tell whether a subscription is connected, so once a publisher is visible the server listens
+  for up to 1 second more (never past the limit), or until the first message, before the window starts.
+- Messages received while waiting count toward `message_limit`. With only a count limit, a silent topic can
+  still wait indefinitely.
+- `ros2_subscribe_multiple_topics` waits for its topics in parallel; each window starts when its topic is ready.
+
+For each topic the reply includes `discovery_wait_s` and `publisher_count` at the end of discovery (or of the call, if there was none until then). On newer
+ROS 2 releases the count reflects DDS matches (`matched`); on Humble it is graph visibility (`graph`), and
+`discovery_wait_s` is the time until the publisher was visible. If the count is unavailable, the tool reports
+`None` and continues receiving messages.
+
 ## 🤖 Prompts
 ### 📘 Want to create a custom prompt? [Check the guide here](docs/CREATE_PROMPT.md)
 
