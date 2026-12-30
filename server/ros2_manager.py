@@ -23,7 +23,6 @@ from rosidl_runtime_py.utilities import get_service, get_message
 from rosidl_runtime_py.set_message import set_message_fields
 from rosidl_runtime_py import message_to_ordereddict
 
-from rclpy.action import get_action_names_and_types
 from dateutil import parser
 import numpy as np
 import array
@@ -51,6 +50,14 @@ from .timed_publish import (
     run_registered_timed_publish,
     validate_timed_publish_args,
 )
+
+try:
+    from rclpy.action import get_action_names_and_types
+except ImportError:  # rclpy 11.1 (Rolling) dropped the function for a Node method
+
+    def get_action_names_and_types(node):
+        return node.get_action_names_and_types()
+
 
 QOS_DEPTH = 1_000
 SUBCRIPTION_DURATION_TIME = 5.0
