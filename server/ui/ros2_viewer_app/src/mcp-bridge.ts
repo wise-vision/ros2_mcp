@@ -53,6 +53,17 @@ if (typeof window !== "undefined") {
   });
 }
 
+const ANSWER_TIMEOUT_MS = 8000;
+const NO_ANSWER = { message: "Timeout waiting for host response." };
+
+/** The host's own bridge may have no time limit: a call that is never answered must fail here too. */
+function withTimeout(answer: Promise<unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(NO_ANSWER), ANSWER_TIMEOUT_MS);
+    answer.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
 function rpcRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const id = rpcId++;
@@ -61,9 +72,9 @@ function rpcRequest(method: string, params: Record<string, unknown>): Promise<un
     setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id);
-        reject({ message: "Timeout waiting for host response." });
+        reject(NO_ANSWER);
       }
-    }, 8000);
+    }, ANSWER_TIMEOUT_MS);
   });
 }
 
@@ -72,10 +83,10 @@ export async function callTool(name: string, args: Record<string, unknown> = {})
   const bridge = getBridge();
   if (bridge) {
     if (typeof bridge.callTool === "function") {
-      return await bridge.callTool({ name, arguments: finalArgs });
+      return await withTimeout(bridge.callTool({ name, arguments: finalArgs }));
     }
     if (typeof bridge.tools?.call === "function") {
-      return await bridge.tools.call(name, finalArgs);
+      return await withTimeout(bridge.tools.call(name, finalArgs));
     }
   }
   return await rpcRequest("tools/call", { name, arguments: finalArgs });

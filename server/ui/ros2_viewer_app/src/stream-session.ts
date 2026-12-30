@@ -150,7 +150,7 @@ export function createStreamSession(io: StreamIO) {
           kick();
           return;
         }
-        if (reply.available) {
+        if (reply.available && !polled.paused) {
           polled.seq = reply.seq || polled.seq;
           io.onFrame(reply, polled.wanted);
         }
