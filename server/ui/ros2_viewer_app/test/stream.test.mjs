@@ -589,3 +589,35 @@ test("a view the user chose is not overridden by the configured topic and kind",
   assert.equal(viewer.sessions.find((s) => s.id === liveSessions(viewer)[0]).topic, "/points");
   assert.equal(viewer.errorText(), "");
 });
+
+test("a configured topic the view cannot show leaves the selection settled", async (t) => {
+  const viewer = await openViewer(t, { topics: [CAMERA, NUMBERS[0]], config: { topicName: "/a" } });
+  await viewer.ready();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s1"), "polls of s1");
+  await settle();
+  await assertOnePolledSession(viewer);
+  assert.equal(viewer.sessions[0].topic, "/camera");
+});
+
+test("a configured kind that contradicts the configured topic leaves the selection settled", async (t) => {
+  const viewer = await openViewer(t, {
+    topics: [CAMERA, CLOUD],
+    config: { preferredKind: "image", topicName: "/points" },
+  });
+  await viewer.ready();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s1"), "polls of s1");
+  await settle();
+  await assertOnePolledSession(viewer);
+  assert.equal(viewer.sessions[0].topic, "/camera");
+});
+
+test("a topic refresh that lists nothing leaves a running stream alone", async (t) => {
+  let refreshes = 0;
+  const viewer = await startedViewer(t, { tools: { ros2_topic_list: () => (++refreshes === 1 ? [CAMERA] : []) } });
+  viewer.click("Refresh topics");
+  await settle();
+  assert.deepEqual(viewer.stopped(), []);
+  assert.equal(viewer.button("Stop").disabled, false);
+});

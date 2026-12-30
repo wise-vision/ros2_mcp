@@ -118,7 +118,9 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
     removes the app's frame at once may not pass the request on.
 - The ROS 2 Viewer App collects plot fields from the streamed messages (they were all discarded). Switching the
   view, also while a stream is starting, restarts the stream with a topic of the new view, or stops it if there
-  is none.
+  is none. A view you chose is no longer overridden by the configured topic or kind.
+- In the ROS 2 Viewer App, **Stop** also works while a stream is starting or restarting, and nothing starts again
+  behind it. A stop that fails is tried once more; if that fails too, the viewer shows the error and is stopped.
 - The ROS 2 Viewer App accepts tool replies only from its host window, no longer from any window that posts one.
 
 ## 2610 (2026-09-29)
