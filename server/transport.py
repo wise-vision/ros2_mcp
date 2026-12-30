@@ -17,7 +17,6 @@ from mcp.server.transport_security import (
     TransportSecuritySettings,
 )
 from starlette.requests import Request
-from starlette.responses import Response
 from starlette.routing import Route, Mount
 from starlette.applications import Starlette
 from starlette.types import Scope, Receive, Send
@@ -80,35 +79,36 @@ class TransportMixin:
         sse = SseServerTransport(message_path, security_settings=security_settings)
         security = TransportSecurityMiddleware(security_settings)
 
-        async def handle_sse(scope: Scope, receive: Receive, send: Send):
-            async with sse.connect_sse(scope, receive, send) as streams:
-                await self._mcp_server.run(
-                    streams[0],
-                    streams[1],
-                    self._mcp_server.create_initialization_options(),
+        mcp_server = self._mcp_server
+
+        class _SSEApp:
+            """A plain ASGI app, like _StreamableHTTPApp: the event stream is the whole
+            response. A Starlette request/response endpoint would have to return
+            something after it, and that is logged as a crash."""
+
+            async def __call__(
+                self, scope: Scope, receive: Receive, send: Send
+            ) -> None:
+                # Reject here, before the stream starts: connect_sse would send the
+                # same 4xx and then raise, which the server logs as a crash. The SDK's
+                # own check inside connect_sse stays as a backstop.
+                rejection = await security.validate_request(
+                    Request(scope, receive), is_post=False
                 )
-
-        # Wrapping ASGI app in a HTTP-style endpoint
-        async def sse_endpoint(request: Request) -> Response:
-            # Reject here, before the stream starts: connect_sse would send the
-            # same 4xx and then raise, which the server logs as a crash. The SDK's
-            # own check inside connect_sse stays as a backstop.
-            rejection = await security.validate_request(request, is_post=False)
-            if rejection is not None:
-                return rejection
-
-            async def _asgi_app(scope, receive, send):
-                await handle_sse(scope, receive, send)
-
-            await _asgi_app(request.scope, request.receive, request._send)
-            # The stream already answered; an empty Response keeps Starlette from
-            # calling None (a TypeError logged on every client disconnect).
-            return Response()
+                if rejection is not None:
+                    await rejection(scope, receive, send)
+                    return
+                async with sse.connect_sse(scope, receive, send) as streams:
+                    await mcp_server.run(
+                        streams[0],
+                        streams[1],
+                        mcp_server.create_initialization_options(),
+                    )
 
         # debug stays off: Starlette's debug mode returns tracebacks to HTTP callers.
         app = Starlette(
             routes=[
-                Route(sse_path, endpoint=sse_endpoint, methods=["GET"]),
+                Route(sse_path, endpoint=_SSEApp(), methods=["GET"]),
                 Mount(message_path, app=sse.handle_post_message),
             ],
         )
