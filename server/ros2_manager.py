@@ -33,6 +33,7 @@ from PIL import Image as PILImage
 import base64
 import io
 import time
+import uuid
 from rclpy.task import Future
 from builtin_interfaces.msg import Time, Duration
 from std_msgs.msg import Header
@@ -1486,25 +1487,29 @@ class _MCPStreamSession:
             goal_msg = action_cls.Goal()
             set_message_fields(goal_msg, goal_fields)
 
-            send_future = client.send_goal_async(goal_msg)
-            self._spin_shared_node_until_future_complete(send_future)
+            # The goal id is chosen here so that it can be reported even if the
+            # server never answers. Imported here: see _wait_for_acknowledgment.
+            from unique_identifier_msgs.msg import UUID
+
+            goal_uuid = uuid.uuid4()
+            send_future = client.send_goal_async(goal_msg, goal_uuid=UUID(uuid=list(goal_uuid.bytes)))
+            self._spin_shared_node_until_future_complete(send_future, timeout_sec=GOAL_RESPONSE_TIMEOUT_SEC)
+            if not send_future.done():
+                # Not a rejection: the request is out and the robot may still act on it.
+                return {
+                    "error": (
+                        f"Goal request to action server '{action_name}' timed out: no answer within "
+                        f"{GOAL_RESPONSE_TIMEOUT_SEC:g} s. The goal may still be accepted and carried out; "
+                        f"it can be cancelled with goal_id {goal_uuid.hex}."
+                    ),
+                    "goal_id": goal_uuid.hex,
+                }
 
             goal_handle = send_future.result()
             if goal_handle is None:
                 return {"error": "Failed to send goal (no goal handle returned)."}
 
             accepted = bool(goal_handle.accepted)
-
-            goal_id_hex = None
-            try:
-                uuid_bytes = getattr(
-                    getattr(goal_handle, "goal_id", None), "uuid", None
-                )
-                if uuid_bytes:
-                    goal_id_hex = "".join(f"{b:02x}" for b in uuid_bytes)
-            except Exception:
-                # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                pass
 
             send_goal_stamp = None
             try:
@@ -1520,7 +1525,7 @@ class _MCPStreamSession:
 
             response = {
                 "accepted": accepted,
-                "goal_id": goal_id_hex,
+                "goal_id": goal_uuid.hex,
                 "send_goal_stamp": send_goal_stamp,
                 "waited": False,
                 "result_timeout_sec": None,
@@ -1961,6 +1966,7 @@ for _name in (
     "cancel_timed_publish",
     "shutdown",
     "send_action_goal",
+    "_hex_to_uuid_bytes",
     "cancel_action_goal",
     "action_request_result",
     "action_subscribe_feedback",
