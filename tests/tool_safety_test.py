@@ -21,6 +21,17 @@ import pytest
 
 from server import server as srv
 from server import tool_safety
+from server import tools_ros2
+
+
+@pytest.fixture(autouse=True)
+def _every_dependency_installed(monkeypatch):
+    """The classification covers every tool, also the history tool where lora_msgs is missing."""
+    monkeypatch.setattr(tools_ros2.ROS2GetMessages, "unavailable_reason", lambda self: None)
+    srv.configure_tools(read_only=False)
+    yield
+    monkeypatch.undo()
+    srv.configure_tools(read_only=False)
 
 
 @pytest.fixture(autouse=True)
@@ -67,9 +78,8 @@ def test_default_mode_registers_everything():
     assert tool_safety.MUTATING_TOOLS <= names
 
 
-def test_every_registered_tool_is_classified():
-    srv.configure_tools(read_only=False)
-    registered = set(srv.tool_handlers)
+def test_every_known_tool_is_classified():
+    registered = set(srv.all_tool_handlers())  # also a tool whose dependency is missing here
     classified = set(tool_safety.READ_ONLY_TOOLS) | set(tool_safety.MUTATING_TOOLS)
     unreviewed = registered - classified
     stale = classified - registered

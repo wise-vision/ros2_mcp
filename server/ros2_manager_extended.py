@@ -13,6 +13,7 @@ import asyncio
 import importlib
 from contextlib import ExitStack
 
+from .image_decode import open_compressed_image
 from .ros2_manager import ROS2Manager, TopicReceiver, receive_topics
 from .timed_publish import run_registered_timed_publish, validate_timed_publish_args
 import time
@@ -165,9 +166,9 @@ class ExtendedROS2Manager:
                 images = []
                 for ros_msg in received:
                     try:
-                        # ros_msg.format is e.g. "jpeg" or "jpeg; quality=90"; Pillow
-                        # detects the codec from the bytes, so it is not needed here.
-                        pil_img = PILImage.open(io.BytesIO(ros_msg.data))
+                        # ros_msg.format is e.g. "jpeg" or "jpeg; quality=90"; the codec is
+                        # detected from the bytes (JPEG or PNG only), so it is not needed here.
+                        pil_img = open_compressed_image(ros_msg.data)
                         if pil_img.mode not in ("RGB", "RGBA"):
                             pil_img = pil_img.convert("RGB")
 

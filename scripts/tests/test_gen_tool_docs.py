@@ -404,7 +404,7 @@ def test_enumeration_equals_real_handler_registry():
     import server.server as srv  # noqa: E402  (after load_registry sets env/path)
 
     tools = gen.collect_tools(registry, is_mutating=None)
-    assert [t["name"] for t in tools] == sorted(srv.tool_handlers.keys())
+    assert [t["name"] for t in tools] == sorted(srv.all_tool_handlers().keys())
     assert len(tools) >= 20
     for t in tools:
         assert t["description"]
