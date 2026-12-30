@@ -111,6 +111,11 @@ function b64ToArrayBuffer(b64: string): ArrayBuffer {
   return bytes.buffer;
 }
 
+/** Stop a session the viewer no longer wants. Nothing is left to report a failure to. */
+function discardSession(sessionId: string): void {
+  callTool("ros2_stream_stop", { session_id: sessionId }).catch(() => {});
+}
+
 const PLOT_MAX_POINTS = 600;
 const PLOT_MAX_POINTS_HARD = 5000;
 const PLOT_MAX_FIELDS = 220;
@@ -755,6 +760,7 @@ function App() {
   const seqRef = useRef(0);
   const pollingRef = useRef(false);
   const startInFlightRef = useRef(false);
+  const goneRef = useRef(false); // unmounted, or the page was hidden for good
   const modeRef = useRef<Mode>(mode);
   // The poll loop keeps the callbacks of the render that started it: they read the selection from here.
   const selectedTopicRef = useRef(selectedTopic);
@@ -1191,7 +1197,7 @@ function App() {
 
     // One start at a time: a second one would create a server session that nothing stops. If the selection
     // changed in the meantime, the restart effects below replace the session once it is there.
-    if (startInFlightRef.current) return;
+    if (startInFlightRef.current || goneRef.current) return;
 
     try {
       logLine(`Starting stream for ${topicName} (${modeRef.current})`);
@@ -1241,6 +1247,11 @@ function App() {
       const shouldAutoCollapse = autoCollapseRef.current;
       autoCollapseRef.current = false;
       
+      if (goneRef.current) {
+        if (obj.session_id) discardSession(obj.session_id);
+        return;
+      }
+
       if (obj.error) {
         updateStatus(obj, true);
         logLine(`Stream start error: ${obj.error}`);
@@ -1315,6 +1326,27 @@ function App() {
       return next;
     });
   }, [running, startPolling]);
+
+  // The server keeps a session until it is told to stop: stop it when the viewer goes away.
+  useEffect(() => {
+    const leave = () => {
+      goneRef.current = true;
+      pollingRef.current = false;
+      if (sessionIdRef.current) discardSession(sessionIdRef.current);
+      clearStreamState();
+    };
+    // A page restored from the back/forward cache comes back stopped, and may start again.
+    const comeBack = () => {
+      goneRef.current = false;
+    };
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", comeBack);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("pageshow", comeBack);
+      leave();
+    };
+  }, [clearStreamState]);
 
   // Initial topic refresh
   useEffect(() => {
@@ -1456,7 +1488,7 @@ function App() {
 
   // Restart stream if the selected topic changes while running
   useEffect(() => {
-    if (!running) return;
+    if (!running || !sessionIdRef.current) return; // the session can be gone before this render's effect runs
     if (!selectedTopic) return;
     if (selectedTopic === currentStreamTopicRef.current) return;
     if (restartInFlightRef.current) return;
@@ -1470,7 +1502,7 @@ function App() {
   }, [selectedTopic, running, stopStreamInternal, startStreamInternal]);
 
   useEffect(() => {
-    if (!running) return;
+    if (!running || !sessionIdRef.current) return; // the session can be gone before this render's effect runs
     if (!selectedTopic) return;
     if (restartInFlightRef.current) return;
     if (streamModeRef.current === mode) return;

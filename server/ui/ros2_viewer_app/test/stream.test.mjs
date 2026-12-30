@@ -123,3 +123,61 @@ test("a view switched while the start is in flight replaces the session", async 
   assert.deepEqual(viewer.sessions.map((s) => s.kind), ["image", "message"]);
   assert.deepEqual(viewer.stopped(), ["s1"]);
 });
+
+for (const [name, leave] of [
+  ["unmount", (viewer) => viewer.unmount()],
+  ["pagehide", (viewer) => viewer.pageEvent("pagehide")],
+]) {
+  test(`${name} stops the live session`, async (t) => {
+    const viewer = await startedViewer(t);
+    leave(viewer);
+    await assertNoMorePolls(viewer);
+    assert.deepEqual(viewer.stopped(), ["s1"]);
+  });
+
+  test(`${name} stops a paused session`, async (t) => {
+    const viewer = await startedViewer(t);
+    viewer.click("Pause");
+    await settle();
+    leave(viewer);
+    await settle();
+    assert.deepEqual(viewer.stopped(), ["s1"]);
+  });
+
+  test(`${name} with a start in flight stops the session it creates`, async (t) => {
+    const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+    await viewer.ready();
+    viewer.click("Start");
+    leave(viewer);
+    await settle();
+    assert.deepEqual(viewer.stopped(), []);
+    viewer.callsTo("ros2_stream_start")[0].answer();
+    await waitFor(() => viewer.stopped().length === 1, "the stop");
+    await settle();
+    assert.deepEqual(viewer.stopped(), ["s1"]);
+    assert.equal(viewer.callsTo("ros2_stream_next").length, 0);
+  });
+
+  test(`${name} during a restart does not start another session`, async (t) => {
+    const viewer = await startedViewer(t, { topics: NUMBERS, config: { preferredKind: "plot" } });
+    viewer.hold.push("ros2_stream_stop");
+    viewer.selectTopic("/b");
+    await waitFor(() => viewer.callsTo("ros2_stream_stop").length === 1, "the restart's stop");
+    leave(viewer);
+    await settle();
+    for (const call of viewer.callsTo("ros2_stream_stop")) call.answer();
+    await settle();
+    assert.equal(viewer.callsTo("ros2_stream_start").length, 1);
+  });
+}
+
+test("a page restored after pagehide shows a stopped viewer that can start again", async (t) => {
+  const viewer = await startedViewer(t);
+  viewer.pageEvent("pagehide", true);
+  viewer.pageEvent("pageshow", true);
+  await settle();
+  assert.equal(viewer.button("Stop").disabled, true);
+  viewer.click("Start");
+  await waitFor(() => viewer.callsTo("ros2_stream_next").at(-1)?.args.session_id === "s2", "polls of s2");
+  assert.deepEqual(viewer.stopped(), ["s1"]);
+});
