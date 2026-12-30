@@ -16,6 +16,7 @@ not have: there the server only sees that a publisher EXISTS, not that the new s
 
 import threading
 import time
+from unittest.mock import patch
 
 import pytest
 import rclpy
@@ -24,6 +25,7 @@ from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from rclpy.subscription import Subscription
 from std_msgs.msg import String
 
+from server import ros2_manager, tools_ros2_extended
 from server.ros2_manager import ROS2Manager
 from server.ros2_manager_extended import ExtendedROS2Manager
 
@@ -43,6 +45,7 @@ class Peer:
         self.node = rclpy.create_node("discovery_peer", context=self.context)
         self.executor = SingleThreadedExecutor(context=self.context)
         self.executor.add_node(self.node)
+        self.timers: list[threading.Timer] = []
         self.stop = threading.Event()
         self.thread = threading.Thread(target=self._spin, daemon=True)
         self.thread.start()
@@ -64,11 +67,15 @@ class Peer:
                 self.node.create_timer(period, lambda: pub.publish(String(data="tick")))
 
         if delay:
-            threading.Timer(delay, start).start()
+            self.timers.append(threading.Timer(delay, start))
+            self.timers[-1].start()
         else:
             start()
 
     def close(self):
+        for timer in self.timers:
+            timer.cancel()
+            timer.join()
         self.stop.set()
         self.thread.join(3)
         self.executor.shutdown()
@@ -97,6 +104,13 @@ def no_match_count(monkeypatch):
         if "get_publisher_count" in vars(cls):
             monkeypatch.delattr(cls, "get_publisher_count")
     assert not hasattr(Subscription, "get_publisher_count")
+
+
+@pytest.fixture
+def reliable_default(monkeypatch):
+    """What SYSTEM_DEFAULT means for a subscription under Cyclone DDS. Fast DDS makes it best effort, which would
+    connect to a best-effort publisher by luck."""
+    monkeypatch.setattr(ros2_manager, "_fresh_default_qos", lambda: QoSProfile(depth=10))
 
 
 def _listed(manager, topic, publishers=0):
@@ -133,7 +147,7 @@ def test_a_late_publisher_is_heard_and_the_wait_is_reported(ros, subscribe):
 
 
 @both
-def test_a_late_best_effort_publisher_is_heard(ros, subscribe):
+def test_a_late_best_effort_publisher_is_heard(ros, reliable_default, subscribe):
     """Cameras and lidars publish best effort; a reliable subscription never connects to them."""
     manager, peer = ros
     peer.list_topic("/late_sensor")
@@ -142,26 +156,68 @@ def test_a_late_best_effort_publisher_is_heard(ros, subscribe):
     assert subscribe(manager, "/late_sensor", duration=0.5)["count"] >= 1
 
 
-@both
-def test_the_latched_message_of_a_node_that_starts_late_is_delivered(ros, subscribe):
-    """A map server that comes up during the wait. It publishes once, before anyone has discovered it, so only a
-    transient-local subscription still gets the message."""
-    manager, peer = ros
-    peer.list_topic("/late_map")
-    _listed(manager, "/late_map")
+def _latched_node(topic, delay):
+    """A map server that comes up later. It publishes once, before anyone has discovered it, so only a
+    transient-local subscription still gets the message. Returns a function that waits for it and closes it."""
     late = []
 
     def start():
         late.append(Peer())
-        late[0].publish("/late_map", qos=LATCHED, once=True)
+        late[0].publish(topic, qos=LATCHED, once=True)
 
-    timer = threading.Timer(1.0, start)
+    timer = threading.Timer(delay, start)
     timer.start()
+
+    def close():
+        timer.join()
+        late[0].close()
+
+    return close
+
+
+@both
+def test_the_latched_message_of_a_node_that_starts_late_is_delivered(ros, subscribe):
+    manager, peer = ros
+    peer.list_topic("/late_map")
+    _listed(manager, "/late_map")
+    close = _latched_node("/late_map", 1.0)
     try:
         assert subscribe(manager, "/late_map", duration=1.0)["count"] == 1
     finally:
-        timer.join()
-        late[0].close()
+        close()
+
+
+@both
+@pytest.mark.parametrize("wait", ["0", "0.3"], ids=["wait off", "wait over"])
+def test_a_publisher_that_appears_in_the_window_is_heard(ros, reliable_default, subscribe, wait, monkeypatch):
+    """The wait is over, or switched off, but the caller is still listening: QoS must still follow the publisher."""
+    manager, peer = ros
+    monkeypatch.setenv(WAIT_ENV, wait)
+    for topic in ("/window_map", "/window_sensor"):
+        peer.list_topic(topic)
+        _listed(manager, topic)
+    close = _latched_node("/window_map", 0.8)
+    try:
+        assert subscribe(manager, "/window_map", duration=3.0)["count"] == 1
+    finally:
+        close()
+    peer.publish("/window_sensor", qos=BEST_EFFORT, delay=0.8)
+    assert subscribe(manager, "/window_sensor", duration=2.0)["count"] >= 1
+
+
+def test_the_multi_topic_tool_reports_the_wait_per_topic(ros):
+    manager, peer = ros
+    peer.publish("/tool_live", period=0.05)
+    peer.list_topic("/tool_empty")
+    _listed(manager, "/tool_live", publishers=1)
+    _listed(manager, "/tool_empty")
+    with patch.object(tools_ros2_extended, "get_ros_extended", lambda: ExtendedROS2Manager(manager)):
+        content = tools_ros2_extended.SubscribeMultipleTopicsTool().run_tool(
+            {"topics": [{"name": "/tool_live", "duration": 0.3}, {"name": "/tool_empty", "duration": 0.3}]}
+        )
+    summaries = [c.text for c in content if "messages received" in getattr(c, "text", "")]
+    assert len(summaries) == 2 and all("discovery_wait_s=" in t for t in summaries), summaries
+    assert any("[/tool_empty] 0 messages" in t and "publisher_count=0" in t for t in summaries), summaries
 
 
 @both
