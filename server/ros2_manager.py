@@ -23,7 +23,6 @@ from rosidl_runtime_py.utilities import get_service, get_message
 from rosidl_runtime_py.set_message import set_message_fields
 from rosidl_runtime_py import message_to_ordereddict
 
-from rclpy.action import get_action_names_and_types
 from dateutil import parser
 import numpy as np
 import array
@@ -42,6 +41,7 @@ from rclpy.qos import QoSReliabilityPolicy
 from rclpy.action import ActionClient
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
+from .image_decode import open_compressed_image
 from .timed_publish import (
     PUBLISH_ACK_TIMEOUT_SEC,
     wait_until_acknowledged,
@@ -50,6 +50,14 @@ from .timed_publish import (
     run_registered_timed_publish,
     validate_timed_publish_args,
 )
+
+try:
+    from rclpy.action import get_action_names_and_types
+except ImportError:  # rclpy 11.1 (Rolling) dropped the function for a Node method
+
+    def get_action_names_and_types(node):
+        return node.get_action_names_and_types()
+
 
 QOS_DEPTH = 1_000
 SUBCRIPTION_DURATION_TIME = 5.0
@@ -202,16 +210,9 @@ class ROS2Manager:
         jpeg_quality: int,
     ) -> dict:
         if msg_type == "sensor_msgs/msg/CompressedImage":
-            fmt = getattr(msg, "format", "") or ""
-            data = getattr(msg, "data", b"") or b""
-            if isinstance(data, (bytes, bytearray, memoryview)) and ("jpeg" in fmt.lower() or "jpg" in fmt.lower()):
-                return {
-                    "mimeType": "image/jpeg",
-                    "data": base64.b64encode(bytes(data)).decode("utf-8"),
-                }
-
+            # Always decoded, whatever the format label says: the label is the publisher's claim.
             try:
-                pil_img = PILImage.open(io.BytesIO(bytes(data)))
+                pil_img = open_compressed_image(msg.data)
                 if pil_img.mode not in ("RGB", "RGBA", "L"):
                     pil_img = pil_img.convert("RGB")
             except Exception as e:
@@ -1116,7 +1117,7 @@ class _MCPStreamSession:
             images = []
             for ros_msg in received:
                 try:
-                    pil_img = PILImage.open(io.BytesIO(ros_msg.data))
+                    pil_img = open_compressed_image(ros_msg.data)
                     if pil_img.mode not in ("RGB", "RGBA"):
                         pil_img = pil_img.convert("RGB")
 

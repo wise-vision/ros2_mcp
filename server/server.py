@@ -96,9 +96,18 @@ def _allowed(name: str) -> bool:
     return not _read_only or name in tool_safety.READ_ONLY_TOOLS
 
 
+def _offered(handler: toolhandler.ToolHandler) -> bool:
+    return _allowed(handler.name) and handler.unavailable_reason() is None
+
+
+def all_tool_handlers() -> dict[str, toolhandler.ToolHandler]:
+    """Every tool this server knows, registered in this installation or not (for the generated docs)."""
+    return dict(_all_tool_handlers)
+
+
 def add_tool_handler(tool_class: toolhandler.ToolHandler):
     _all_tool_handlers[tool_class.name] = tool_class
-    if _allowed(tool_class.name):
+    if _offered(tool_class):
         tool_handlers[tool_class.name] = tool_class
     else:
         tool_handlers.pop(tool_class.name, None)
@@ -112,15 +121,18 @@ def get_tool_handler(name: str) -> toolhandler.ToolHandler | None:
 
 
 def configure_tools(read_only: bool) -> None:
-    """(Re)build the registered tool set. In read-only mode mutating tools are not registered."""
+    """(Re)build the registered tool set.
+
+    Left out: mutating tools in read-only mode, and tools whose dependencies are not installed.
+    """
     global _read_only
     _read_only = bool(read_only)
     tool_handlers.clear()
     for name, handler in _all_tool_handlers.items():
-        if _allowed(name):
+        if _offered(handler):
             tool_handlers[name] = handler
     if _read_only:
-        hidden = sorted(set(_all_tool_handlers) - set(tool_handlers))
+        hidden = sorted(name for name in _all_tool_handlers if not _allowed(name))
         logging.warning("Read-only mode: not registering %s", ", ".join(hidden))
 
 
@@ -180,7 +192,10 @@ async def call_tool(
 
         tool_handler = get_tool_handler(name)
         if not tool_handler:
-            raise ValueError(f"Unknown tool: {name}")
+            # A tool left out for a missing dependency says so; one hidden by read-only mode stays unknown.
+            known = _all_tool_handlers.get(name)
+            reason = known.unavailable_reason() if known and _allowed(name) else None
+            raise ValueError(reason or f"Unknown tool: {name}")
 
         # Handlers with an async path (the publish tools) run on this event
         # loop, inside the request's own task: a timed publish is cancelled by
