@@ -68,6 +68,13 @@ def test_the_registry_entry_does_not_switch_the_minimum_off(manager, monkeypatch
     server = json.loads((pathlib.Path(__file__).resolve().parents[1] / "server.json").read_text())
     values = {v["name"]: v["value"] for p in server["packages"] for v in p["environmentVariables"] if "value" in v}
     for name in SETTINGS:
-        monkeypatch.setenv(f"MCP_ROS_DISCOVERY_{name}", values[f"MCP_ROS_DISCOVERY_{name}"])
+        if f"MCP_ROS_DISCOVERY_{name}" in values:
+            monkeypatch.setenv(f"MCP_ROS_DISCOVERY_{name}", values[f"MCP_ROS_DISCOVERY_{name}"])
     monkeypatch.setattr(manager, "_graph_snapshot", lambda: ((), ()))
     assert _warm_up(manager) >= 3.4
+
+    # A user who lowers only the maximum gets it.
+    monkeypatch.setenv("MCP_ROS_DISCOVERY_TIMEOUT_SEC", "1.0")
+    other = ROS2Manager()
+    monkeypatch.setattr(other, "_graph_snapshot", lambda: ((), ()))
+    assert _warm_up(other) < 1.5
