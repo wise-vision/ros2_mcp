@@ -12,7 +12,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { openViewer, settle, waitFor } from "./harness.mjs";
+import { openViewer, settle, sleep, waitFor } from "./harness.mjs";
 
 const NUMBERS = [
   { topic_name: "/a", topic_type: "std_msgs/msg/Float64" },
@@ -180,4 +180,230 @@ test("a page restored after pagehide shows a stopped viewer that can start again
   viewer.click("Start");
   await waitFor(() => viewer.callsTo("ros2_stream_next").at(-1)?.args.session_id === "s2", "polls of s2");
   assert.deepEqual(viewer.stopped(), ["s1"]);
+});
+
+const CLOUD = { topic_name: "/points", topic_type: "sensor_msgs/msg/PointCloud2" };
+const CAMERA = { topic_name: "/camera", topic_type: "sensor_msgs/msg/Image" };
+
+const starts = (viewer) => viewer.callsTo("ros2_stream_start");
+const polledSessions = (viewer) => viewer.callsTo("ros2_stream_next").map((c) => c.args.session_id);
+const collapsed = (viewer) => viewer.win.document.querySelector("main").className === "is-collapsed";
+const restore = (viewer) => {
+  viewer.pageEvent("pagehide", true);
+  viewer.pageEvent("pageshow", true);
+};
+
+/** A plot viewer streaming /a, with the restart to /b waiting for the stop of s1. */
+async function restartingViewer(t) {
+  const viewer = await startedViewer(t, { topics: NUMBERS, config: { preferredKind: "plot" } });
+  viewer.hold.push("ros2_stream_stop");
+  viewer.selectTopic("/b");
+  await waitFor(() => viewer.callsTo("ros2_stream_stop").length === 1, "the restart's stop");
+  return viewer;
+}
+
+test("a click between the start's answer and the re-render creates no second session", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  starts(viewer)[0].answer();
+  // Click at every step of the promise chain that handles the answer.
+  for (let tick = 0; tick < 100; tick++) {
+    await null;
+    viewer.button("Start").click();
+  }
+  await settle();
+  assert.equal(starts(viewer).length, 1);
+});
+
+test("a restart whose stop failed stops the old session again before it starts the new one", async (t) => {
+  const viewer = await restartingViewer(t);
+  viewer.hold.length = 0;
+  viewer.callsTo("ros2_stream_stop")[0].fail("stop timed out");
+  await waitFor(() => starts(viewer).length === 2, "the new session");
+  await settle();
+  const order = viewer.calls
+    .filter((c) => c.name === "ros2_stream_stop" || c.name === "ros2_stream_start")
+    .map((c) => (c.name === "ros2_stream_stop" ? `stop ${c.args.session_id}` : `start ${c.args.topic_name}`));
+  assert.deepEqual(order, ["start /a", "stop s1", "stop s1", "start /b"]);
+  assert.equal(polledSessions(viewer).at(-1), "s2");
+});
+
+test("a start from before pagehide stays dead on the restored page", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  restore(viewer);
+  await settle();
+  starts(viewer)[0].answer();
+  await settle();
+  assert.deepEqual(viewer.stopped(), ["s1"]);
+  assert.deepEqual(polledSessions(viewer), []);
+  assert.equal(viewer.button("Stop").disabled, true);
+});
+
+test("on a restored page Start works before the old start has answered", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  restore(viewer);
+  await settle();
+  viewer.click("Start");
+  assert.equal(starts(viewer).length, 2);
+  starts(viewer)[0].answer(); // the old one, late
+  await settle();
+  viewer.button("Start").click(); // the new one is still in flight
+  assert.equal(starts(viewer).length, 2);
+  starts(viewer)[1].answer();
+  await waitFor(() => polledSessions(viewer).includes("s2"), "polls of s2");
+  await settle();
+  assert.deepEqual(viewer.stopped(), ["s1"]);
+  assert.ok(!polledSessions(viewer).includes("s1"));
+});
+
+test("a restart from before pagehide starts nothing on the restored page", async (t) => {
+  const viewer = await restartingViewer(t);
+  restore(viewer);
+  await settle();
+  for (const call of viewer.callsTo("ros2_stream_stop")) call.answer();
+  await settle();
+  assert.equal(starts(viewer).length, 1);
+});
+
+test("the late stop of a restart from before pagehide leaves the next session alone", async (t) => {
+  const viewer = await restartingViewer(t);
+  restore(viewer);
+  await settle();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s2"), "polls of s2");
+  for (const call of viewer.callsTo("ros2_stream_stop")) call.answer();
+  await settle();
+  assert.equal(starts(viewer).length, 2);
+  assert.equal(viewer.button("Stop").disabled, false);
+  viewer.hold.length = 0;
+  viewer.click("Stop");
+  await settle();
+  assert.equal(viewer.stopped().at(-1), "s2");
+});
+
+test("a poll loop from before pagehide does not go on beside the new one", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_next"] });
+  await viewer.ready();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).length === 1, "the poll of s1");
+  restore(viewer);
+  await settle();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s2"), "the poll of s2");
+  viewer.callsTo("ros2_stream_next")[0].answer();
+  await settle();
+  assert.deepEqual(polledSessions(viewer), ["s1", "s2"]);
+});
+
+test("a view without a compatible topic, chosen while the start is in flight, stops the session", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  viewer.selectView("pointcloud");
+  await settle();
+  starts(viewer)[0].answer();
+  await settle();
+  assert.deepEqual(viewer.stopped(), ["s1"]);
+  assert.deepEqual(polledSessions(viewer), []);
+  assert.equal(starts(viewer).length, 1);
+  assert.equal(viewer.button("Stop").disabled, true);
+});
+
+for (const delay of [150, 0]) {
+  test(`a view with a topic of its own, chosen ${delay} ms before the start answers, gets its session`, async (t) => {
+    const viewer = await openViewer(t, { topics: [CAMERA, CLOUD], hold: ["ros2_stream_start"] });
+    await viewer.ready();
+    viewer.click("Start");
+    viewer.selectView("pointcloud");
+    if (delay) await sleep(delay);
+    else await null;
+    viewer.hold.length = 0;
+    starts(viewer)[0].answer();
+    await waitFor(() => polledSessions(viewer).includes("s2"), "polls of s2");
+    await settle();
+    assert.deepEqual(viewer.sessions.map((s) => [s.topic, s.kind]), [["/camera", "image"], ["/points", "pointcloud"]]);
+    assert.deepEqual(viewer.stopped(), ["s1"]);
+    assert.ok(!polledSessions(viewer).includes("s1"));
+    assert.equal(viewer.errorText(), "");
+  });
+}
+
+for (const [name, late] of [
+  ["error result", (call) => call.answer()],
+  ["failed request", (call) => call.fail("Unknown session_id: s1")],
+]) {
+  test(`a late poll of a stopped session (${name}) does not touch the next one`, async (t) => {
+    const viewer = await openViewer(t, {
+      hold: ["ros2_stream_next"],
+      tools: { ros2_stream_next: () => ({ error: "Unknown session_id: s1" }) },
+    });
+    await viewer.ready();
+    viewer.click("Start");
+    await waitFor(() => polledSessions(viewer).length === 1, "the poll of s1");
+    restore(viewer);
+    await settle();
+    viewer.click("Start");
+    await waitFor(() => polledSessions(viewer).includes("s2"), "the poll of s2");
+    late(viewer.callsTo("ros2_stream_next")[0]);
+    await settle();
+    assert.deepEqual(viewer.stopped(), ["s1"]);
+    assert.equal(viewer.errorText(), "");
+    assert.equal(viewer.button("Stop").disabled, false);
+  });
+}
+
+test("a click before the auto-start still collapses the panel", async (t) => {
+  const viewer = await openViewer(t, {
+    hold: ["ros2_viewer_config", "ros2_stream_start"],
+    tools: { ros2_viewer_config: () => ({ autoStart: true }) },
+  });
+  await viewer.ready();
+  viewer.click("Start");
+  for (const call of viewer.callsTo("ros2_viewer_config")) call.answer();
+  await settle();
+  assert.equal(starts(viewer).length, 1);
+  starts(viewer)[0].answer();
+  await waitFor(() => collapsed(viewer), "the collapsed panel");
+});
+
+for (const [name, config, expected] of [
+  ["a rejected auto-start", { autoStart: true }, "host timeout"],
+  ["a refused auto-start", { autoStart: true }, "no publisher"],
+]) {
+  test(`${name} does not collapse the panel on the next manual start`, async (t) => {
+    let attempts = 0;
+    const viewer = await openViewer(t, {
+      config,
+      hold: ["ros2_stream_start"],
+      tools: { ros2_stream_start: () => (++attempts === 1 ? { error: expected } : { session_id: "ok" }) },
+    });
+    await waitFor(() => starts(viewer).length === 1, "the auto-start");
+    if (name.includes("rejected")) starts(viewer)[0].fail(expected);
+    else starts(viewer)[0].answer();
+    await waitFor(() => viewer.errorText() === expected, "the start error");
+    await settle();
+    viewer.click("Start");
+    starts(viewer)[1].answer();
+    await waitFor(() => polledSessions(viewer).includes("ok"), "the first poll");
+    await settle();
+    assert.equal(collapsed(viewer), false);
+  });
+}
+
+test("nothing is auto-started while the page is hidden", async (t) => {
+  const viewer = await openViewer(t, { config: { autoStart: true }, hold: ["ros2_topic_list"] });
+  await waitFor(() => viewer.callsTo("ros2_topic_list").length === 1, "the topic list request");
+  viewer.pageEvent("pagehide", true);
+  viewer.callsTo("ros2_topic_list")[0].answer();
+  await settle();
+  assert.equal(starts(viewer).length, 0);
+  viewer.pageEvent("pageshow", true);
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s1"), "polls of s1");
+  assert.equal(collapsed(viewer), false);
 });

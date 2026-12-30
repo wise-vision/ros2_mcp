@@ -34,6 +34,18 @@ const bundle = await build({
   target: ["es2020"],
   jsx: "automatic",
   jsxImportSource: "preact",
+  plugins: [
+    {
+      // jsdom has no WebGL: the 3D point cloud view is the one part of the app that is left out.
+      name: "no-webgl",
+      setup(build) {
+        build.onResolve({ filter: /^\.\/PointCloudViewer3D$/ }, (args) => ({ path: args.path, namespace: "stub" }));
+        build.onLoad({ filter: /.*/, namespace: "stub" }, () => ({
+          contents: "export function PointCloudViewer3D() { return null; }",
+        }));
+      },
+    },
+  ],
 });
 const appJs = bundle.outputFiles[0].text;
 
@@ -107,6 +119,7 @@ export async function openViewer(t, { topics, config, tools = {}, hold = [], top
     const call = { name, args: { ...args }, id: message.id };
     const value = (tools[name] ?? defaults[name])(call.args, sessions);
     call.answer = () => post({ jsonrpc: "2.0", id: call.id, result: toolResult(value) });
+    call.fail = (message) => post({ jsonrpc: "2.0", id: call.id, error: { message } });
     calls.push(call);
     if (!hold.includes(name)) setTimeout(call.answer, 1);
   };

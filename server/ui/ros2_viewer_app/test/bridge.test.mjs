@@ -43,6 +43,14 @@ test("a reply without a source window is ignored", async (t) => {
   await assertOnlyTheHostAnswerCounts(viewer, request);
 });
 
+test("a detached app (no parent window) does not take a reply without a source", async (t) => {
+  const { viewer, request } = await pendingTopicList(t);
+  Object.defineProperty(viewer.win, "parent", { value: null, configurable: true });
+  viewer.post({ jsonrpc: "2.0", id: request.id, result: FORGED }, null);
+  await settle();
+  assert.deepEqual(viewer.topicOptions(), [""], "the forged answer was applied");
+});
+
 test("a request from the host that reuses a pending id is not taken as the reply", async (t) => {
   const { viewer, request } = await pendingTopicList(t);
   viewer.post({ jsonrpc: "2.0", id: request.id, method: "ping" });
