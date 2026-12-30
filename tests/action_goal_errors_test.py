@@ -70,6 +70,7 @@ class _Server:
         self.accepted.append(goal_id)
         deadline = time.monotonic() + 20.0
         while not (handle.is_cancel_requested or self._stop.is_set() or time.monotonic() > deadline):
+            handle.publish_feedback(Fibonacci.Feedback(sequence=[0, 1]))
             time.sleep(0.02)
         if handle.is_cancel_requested:
             handle.canceled()
@@ -246,6 +247,8 @@ def test_the_other_action_tools_follow_the_remapping_too(remapped):
     goal_id = manager.send_action_goal("/aliased", ACTION_TYPE, {"order": 3})["goal_id"]
     frames = manager.action_subscribe_status("/aliased", duration_sec=3.0, max_messages=1)["frames"]
     assert goal_id in {st["goal_id"] for frame in frames for st in frame["statuses"]}, frames
+    feedback = manager.action_subscribe_feedback("/aliased", ACTION_TYPE, duration_sec=5.0, max_messages=1)
+    assert [m["goal_id"] for m in feedback["messages"]] == [goal_id], feedback
     cancel = manager.cancel_action_goal(manager.node, "/aliased", goal_id)
     assert cancel.get("return_code") == 0, cancel
     result = manager.action_request_result("/aliased", ACTION_TYPE, goal_id, timeout_sec=5.0)
@@ -273,6 +276,22 @@ def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent
     assert set(box) == {"send", "cancel", "result"}, f"a call hangs after {list(box)}"
     assert all("positive finite number" in answer.get("error", "") for answer in box.values()), box
     assert server.accepted == []
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+def test_no_action_tool_can_be_told_to_listen_forever(manager, bad):
+    box: dict = {}
+
+    def calls():
+        box["status"] = manager.action_subscribe_status("/nothing", duration_sec=bad)
+        box["feedback"] = manager.action_subscribe_feedback("/nothing", ACTION_TYPE, duration_sec=bad)
+        box["result"] = manager.action_request_result("/nothing", ACTION_TYPE, "0" * 32, wait_for_service_sec=bad)
+
+    thread = threading.Thread(target=calls, daemon=True)
+    thread.start()
+    thread.join(6.0)
+    assert set(box) == {"status", "feedback", "result"}, f"a call hangs after {list(box)}"
+    assert all("finite number" in answer.get("error", "") for answer in box.values()), box
 
 
 def test_an_empty_result_is_an_error_and_cancels_the_goal(manager, server, monkeypatch):
