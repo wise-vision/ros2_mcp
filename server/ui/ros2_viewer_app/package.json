@@ -10,11 +10,12 @@
     "@types/node": "^22.0.0",
     "@types/three": "^0.171.0",
     "esbuild": "^0.25.0",
+    "jsdom": "^26.1.0",
     "typescript": "^5.7.0"
   },
   "scripts": {
     "build": "node build.mjs",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.mjs"
   }
 }
-

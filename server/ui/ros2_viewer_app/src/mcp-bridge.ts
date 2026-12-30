@@ -33,9 +33,14 @@ function getBridge(): MCPBridge | null {
 // Listen for postMessage responses
 if (typeof window !== "undefined") {
   window.addEventListener("message", (ev: MessageEvent) => {
+    // Only the window we post requests to may answer. An MCP App is not told its host's origin, so there is
+    // no origin to check against. (As the top window, `window.parent` is the app's own window.)
+    if (ev.source !== window.parent) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.jsonrpc !== "2.0" || msg.id == null) return;
+    // A request is not a reply: the host's own requests, and as the top window our own, arrive here too.
+    if (msg.method !== undefined) return;
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
