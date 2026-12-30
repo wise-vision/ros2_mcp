@@ -97,6 +97,14 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
   The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
   acknowledged in time (the status stays `published`).
+- Dependencies with known vulnerabilities are updated: `mcp` 1.30.0 (now the minimum), `certifi` 2026.11.20, and Pillow
+  13.0.0 on Python 3.11 and later. Humble (Python 3.10) stays on Pillow 12.3.0: Pillow 13 does not support it.
+- `sensor_msgs/CompressedImage` data is decoded only as JPEG or PNG. Before, whoever published on a topic could make
+  the server run any image decoder Pillow has. Other formats (`compressed_image_transport`'s `tiff` included) now
+  return an error that names the accepted formats.
+- `ros2_get_messages_stored_in_influx_data_base` is listed only where the `lora_msgs` package (WiseVision Data Black
+  Box) is installed; before, it answered `No module named 'lora_msgs'`. Calling it without the package now says what
+  is missing. The Docker images contain the package and keep the tool (#70).
 - `ros2_cancel_action_goal` with a goal id failed on every call (`'ROS2Manager' object has no attribute
   '_hex_to_uuid_bytes'`).
 - `ros2_send_action_goal` answered `"goal_id": null` for accepted goals, so they could not be cancelled.

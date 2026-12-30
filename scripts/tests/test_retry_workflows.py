@@ -119,8 +119,8 @@ def test_every_workflow_apt_install_in_the_repo_is_covered_by_this_test():
 
 def test_the_dockerfile_apt_steps_retry_short_network_blips():
     text = (REPO_ROOT / "Dockerfile").read_text(encoding="utf-8")
-    steps = re.findall(r"apt-get\s[^;&|]*\b(?:update|install)\b[^;&|]*", text)
-    assert len(steps) == 2, steps
+    steps = re.findall(r"apt-get\s[^;&|]*\b(?:update|upgrade|install)\b[^;&|]*", text)
+    assert len(steps) == 5, steps  # update + upgrade (Rolling) in both stages, one install
     for step in steps:
         assert "-o Acquire::Retries=3" in step, step
 
