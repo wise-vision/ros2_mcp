@@ -11,10 +11,10 @@ import typing as t
 from typing import TypedDict, Optional, List, Dict
 import asyncio
 import importlib
-from rclpy.task import Future
+from contextlib import ExitStack
 
 from .image_decode import open_compressed_image
-from .ros2_manager import ROS2Manager
+from .ros2_manager import ROS2Manager, TopicReceiver, receive_topics
 from .timed_publish import run_registered_timed_publish, validate_timed_publish_args
 import time
 import rclpy
@@ -66,97 +66,61 @@ class ExtendedROS2Manager:
             {"name": str, "duration": float (optional), "message_limit": int (optional)}
         :return: Dict mapping topic names to received messages and metadata
         """
-        tmp_node = Node("mcp_multi_subscriber")
-        executor = SingleThreadedExecutor(context=tmp_node.context)
-        executor.add_node(tmp_node)
-
-        available_topics = tmp_node.get_topic_names_and_types()
-        topic_map = {name: types for name, types in available_topics}
-
         subscriptions = []
         result = {}
-        now = time.time()
 
-        for config in topic_configs:
-            name = config.get("name")
-            if not name:
-                result["<invalid_or_empty>"] = {"error": "Missing or empty topic name"}
-                continue
-            duration = config.get("duration")
-            limit = config.get("message_limit")
-            if not duration and not limit:
-                duration = 5.0
+        with ExitStack() as cleanup:
+            tmp_node = Node("mcp_multi_subscriber")
+            cleanup.callback(tmp_node.destroy_node)
+            executor = SingleThreadedExecutor(context=tmp_node.context)
+            cleanup.callback(executor.shutdown)
+            executor.add_node(tmp_node)
+            cleanup.callback(executor.remove_node, tmp_node)
 
-            if name not in topic_map or not topic_map[name]:
-                result[name] = {"error": f"Topic not found or has no types"}
-                continue
+            available_topics = tmp_node.get_topic_names_and_types()
+            topic_map = {name: types for name, types in available_topics}
 
-            msg_type_str = topic_map[name][0]
-            parts = msg_type_str.split("/")
-            if len(parts) < 2:
-                result[name] = {"error": f"Invalid msg type: {msg_type_str}"}
-                continue
+            for config in topic_configs:
+                name = config.get("name")
+                if not name:
+                    result["<invalid_or_empty>"] = {"error": "Missing or empty topic name"}
+                    continue
+                duration = config.get("duration")
+                limit = config.get("message_limit")
+                if not duration and not limit:
+                    duration = 5.0
 
-            try:
-                module = importlib.import_module(f"{parts[0]}.msg")
-                msg_class = getattr(module, parts[-1])
-            except Exception as e:
-                result[name] = {"error": f"Import failed: {str(e)}"}
-                continue
+                if name not in topic_map or not topic_map[name]:
+                    result[name] = {"error": f"Topic not found or has no types"}
+                    continue
 
-            received = []
-            future = Future()
-            qos = self.base_manager.get_qos_profile_for_topic(tmp_node, name)
+                msg_type_str = topic_map[name][0]
+                parts = msg_type_str.split("/")
+                if len(parts) < 2:
+                    result[name] = {"error": f"Invalid msg type: {msg_type_str}"}
+                    continue
 
-            def make_cb(topic_name, rec_list, fut, lim):
-                def _cb(msg):
-                    rec_list.append(msg)
-                    if lim and len(rec_list) >= lim and not fut.done():
-                        fut.set_result(True)
+                try:
+                    module = importlib.import_module(f"{parts[0]}.msg")
+                    msg_class = getattr(module, parts[-1])
+                except Exception as e:
+                    result[name] = {"error": f"Import failed: {str(e)}"}
+                    continue
 
-                return _cb
+                receiver = TopicReceiver(
+                    self.base_manager.get_qos_profile_for_topic,
+                    tmp_node, msg_class, name, duration, limit,
+                )
+                subscriptions.append(
+                    {"topic": name, "msg_type_str": msg_type_str, "receiver": receiver}
+                )
 
-            cb = make_cb(name, received, future, limit)
-            sub = tmp_node.create_subscription(msg_class, name, cb, qos)
-
-            subscriptions.append(
-                {
-                    "topic": name,
-                    "msg_type_str": msg_type_str,
-                    "msg_class": msg_class,
-                    "received": received,
-                    "future": future,
-                    "deadline": now + duration if duration else None,
-                    "subscription": sub,
-                }
-            )
-
-        try:
-            while rclpy.ok():
-                executor.spin_once(timeout_sec=0.1)
-                all_done = True
-                now = time.time()
-                for subscription in subscriptions:
-                    if subscription["future"].done():
-                        if subscription.get("subscription") is not None:
-                            tmp_node.destroy_subscription(subscription["subscription"])
-                            subscription["subscription"] = None
-                        continue
-                    if subscription["deadline"] and now >= subscription["deadline"]:
-                        subscription["future"].set_result(True)
-                    else:
-                        all_done = False
-                if all_done:
-                    break
-        finally:
-            executor.remove_node(tmp_node)
-            executor.shutdown()
-            tmp_node.destroy_node()
+            receive_topics(executor, [s["receiver"] for s in subscriptions])
 
         for subscription in subscriptions:
             topic = subscription["topic"]
             msg_type_str = subscription["msg_type_str"]
-            received = subscription["received"]
+            received = subscription["receiver"].received
             if msg_type_str == "sensor_msgs/msg/Image":
                 # process images into base64 PNGs
                 images = []
@@ -227,12 +191,13 @@ class ExtendedROS2Manager:
                 result[topic] = {"count": len(received), "messages": images}
             else:
                 result[topic] = {
-                    "count": len(subscription["received"]),
+                    "count": len(received),
                     "messages": [
                         self.base_manager.serialize_msg(messages)
-                        for messages in subscription["received"]
+                        for messages in received
                     ],
                 }
+            result[topic].update(subscription["receiver"].discovery_info())
 
         return result
 

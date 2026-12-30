@@ -186,6 +186,20 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
         return [TextContent(type="text", text=json.dumps(response, indent=2))]
 
 
+SUBSCRIBE_DISCOVERY_NOTE = (
+    "A new subscription first waits up to MCP_ROS_SUBSCRIBE_DISCOVERY_SEC (default 5 seconds) for a publisher; "
+    "the receive window starts after that. The reply reports discovery_wait_s (time until a publisher was "
+    "matched; on Humble until one was visible, followed by up to 1 second to connect) and publisher_count."
+)
+
+
+def format_discovery(result: dict) -> str:
+    return (
+        f"\npublisher_count={result['publisher_count']} ({result['publisher_count_source']}), "
+        f"discovery_wait_s={result['discovery_wait_s']}"
+    )
+
+
 class ROS2TopicSubscribe(toolhandler.ToolHandler):
     def __init__(self):
         super().__init__("ros2_topic_subscribe")
@@ -193,7 +207,8 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="""Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.
+            description=f"""Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.
+            {SUBSCRIBE_DISCOVERY_NOTE}
             Before **every** use of this tool, the agent must call 'ros2_topic_list'
             to ensure it has the latest available topics""",
             inputSchema={
@@ -205,7 +220,7 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
                     },
                     "duration": {
                         "type": "number",
-                        "description": "If provided, collects messages for this many seconds.",
+                        "description": "If provided, collects messages for this many seconds after discovery.",
                     },
                     "message_limit": {
                         "type": "integer",
@@ -246,13 +261,10 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
         # Handle messages
         messages = result if isinstance(result, list) else result.get("messages", [])
         count = len(messages) if isinstance(result, list) else result.get("count", 0)
-        
-        outputs.append(
-            TextContent(
-                type="text",
-                text=f"[{topic_name}] {count} messages received."
-            )
-        )
+        summary = f"[{topic_name}] {count} messages received."
+        if isinstance(result, dict) and "discovery_wait_s" in result:
+            summary += format_discovery(result)
+        outputs.append(TextContent(type="text", text=summary))
 
         for i, msg in enumerate(messages):
             # Check if message is an image

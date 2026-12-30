@@ -70,6 +70,12 @@
           "value": "5.0"
         },
         {
+          "name": "MCP_ROS_SUBSCRIBE_DISCOVERY_SEC",
+          "description": "Max time (seconds) a new topic subscription waits for a publisher before its receive window starts (0 = no wait)",
+          "isRequired": false,
+          "value": "5.0"
+        },
+        {
           "name": "MCP_ROS_DISCOVERY_STABLE_SEC",
           "description": "Required 'no changes' window (seconds) before proceeding during discovery warm-up",
           "isRequired": false,
