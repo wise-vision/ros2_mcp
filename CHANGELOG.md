@@ -126,7 +126,8 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   whether the action server accepted that.
 - `ros2_cancel_action_goal` that gets no answer in time says the cancel is not confirmed and may still take effect.
 - Cancelling a goal, reading its result, feedback and status now follow action remappings (`-r /name:=/other`), as
-  sending a goal does. Before, a cancel under the remapped name did not reach the robot.
+  sending a goal does. Before, a cancel under the remapped name did not reach the robot. On Humble, where
+  action clients ignore remappings, all action tools now apply them.
 - The action tools refuse a timeout that is not a positive finite number before anything is sent. A negative one
   waited forever.
 - Action calls no longer leave an action client behind on every call.
