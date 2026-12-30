@@ -242,6 +242,17 @@ test("a start from before pagehide stays dead on the restored page", async (t) =
   assert.equal(viewer.button("Stop").disabled, true);
 });
 
+test("a start from before pagehide that fails reports nothing on the restored page", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  restore(viewer);
+  await settle();
+  starts(viewer)[0].fail("host timeout");
+  await settle();
+  assert.equal(viewer.errorText(), "");
+});
+
 test("on a restored page Start works before the old start has answered", async (t) => {
   const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
   await viewer.ready();
@@ -284,6 +295,28 @@ test("the late stop of a restart from before pagehide leaves the next session al
   viewer.click("Stop");
   await settle();
   assert.equal(viewer.stopped().at(-1), "s2");
+});
+
+test("the late failed stop of a restart from before pagehide shows nothing", async (t) => {
+  const viewer = await restartingViewer(t);
+  restore(viewer);
+  await settle();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s2"), "polls of s2");
+  viewer.callsTo("ros2_stream_stop")[0].fail("stop timed out"); // the restart's stop of s1
+  await settle();
+  // Not errorText(): the plot controls have a status line of their own, here about the missing schema.
+  assert.doesNotMatch(viewer.win.document.body.textContent, /stop timed out/);
+});
+
+test("an unanswered restart from before pagehide does not block the next restart", async (t) => {
+  const viewer = await restartingViewer(t);
+  restore(viewer);
+  await settle();
+  viewer.click("Start");
+  await waitFor(() => polledSessions(viewer).includes("s2"), "polls of s2");
+  viewer.selectTopic("/a");
+  await waitFor(() => viewer.stopped().includes("s2"), "the stop of s2");
 });
 
 test("a poll loop from before pagehide does not go on beside the new one", async (t) => {
@@ -356,6 +389,16 @@ for (const [name, late] of [
     assert.equal(viewer.button("Stop").disabled, false);
   });
 }
+
+test("a view switched on a running stream restarts it with a topic of the new view", async (t) => {
+  const viewer = await startedViewer(t, { topics: [CAMERA, CLOUD] });
+  viewer.selectView("pointcloud");
+  await waitFor(() => polledSessions(viewer).includes("s2"), "polls of s2");
+  await settle();
+  assert.deepEqual(viewer.sessions.map((s) => [s.topic, s.kind]), [["/camera", "image"], ["/points", "pointcloud"]]);
+  assert.deepEqual(viewer.stopped(), ["s1"]);
+  assert.equal(viewer.errorText(), "");
+});
 
 test("a click before the auto-start still collapses the panel", async (t) => {
   const viewer = await openViewer(t, {

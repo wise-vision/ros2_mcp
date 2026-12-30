@@ -12,6 +12,7 @@ import { render, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
 import { useState, useEffect, useRef, useCallback, useMemo } from "preact/hooks";
 import { callTool, extractFirstText } from "./mcp-bridge";
+import { createStreamSession, discardSession } from "./stream-session";
 import { PointCloudViewer3D, PointCloudData } from "./PointCloudViewer3D";
 
 // Types
@@ -109,11 +110,6 @@ function b64ToArrayBuffer(b64: string): ArrayBuffer {
   const bytes = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
   return bytes.buffer;
-}
-
-/** Stop a session the viewer no longer wants. Nothing is left to report a failure to. */
-function discardSession(sessionId: string): void {
-  callTool("ros2_stream_stop", { session_id: sessionId }).catch(() => {});
 }
 
 const PLOT_MAX_POINTS = 600;
@@ -724,7 +720,8 @@ function App() {
   const autoStartRef = useRef(false);
   const autoCollapseRef = useRef(false);
   const userSelectedRef = useRef(false);
-  const restartInFlightRef = useRef(false);
+  const restartInFlightRef = useRef<number | null>(null); // the generation of the restart under way
+  const [replaceFor, setReplaceFor] = useState<number | null>(null); // generation that wants a new session
   const currentStreamTopicRef = useRef<string>("");
   const configFetchRef = useRef(false);
   const lastConfigSigRef = useRef<string | null>(configSignature(embeddedConfig));
@@ -756,20 +753,17 @@ function App() {
   const plotWindowSecRef = useRef<number>(0);
 
   // Refs for streaming
-  const sessionIdRef = useRef<string | null>(null);
+  const [session] = useState(createStreamSession);
   const seqRef = useRef(0);
   const pollingRef = useRef(false);
-  const startInFlightRef = useRef(false);
-  const goneRef = useRef(false); // unmounted, or the page was hidden for good
   const modeRef = useRef<Mode>(mode);
-  // The poll loop keeps the callbacks of the render that started it: they read the selection from here.
+  modeRef.current = mode;
+  // The poll loop and the answers to requests run in the callbacks of an older render: they read from here.
   const selectedTopicRef = useRef(selectedTopic);
   selectedTopicRef.current = selectedTopic;
+  const topicsRef = useRef(topics);
+  topicsRef.current = topics;
 
-  // Keep modeRef in sync
-  useEffect(() => {
-    modeRef.current = mode;
-  }, [mode]);
   useEffect(() => {
     selectedPathsRef.current = selectedPaths;
   }, [selectedPaths]);
@@ -857,7 +851,7 @@ function App() {
   }, [applyRemoteConfig]);
 
   const clearStreamState = useCallback(() => {
-    sessionIdRef.current = null;
+    session.release();
     seqRef.current = 0;
     setRunning(false);
     setPaused(false);
@@ -1087,13 +1081,15 @@ function App() {
   }, [updateStatus, logLine]);
 
   const pollOnce = useCallback(async () => {
-    if (!pollingRef.current || !sessionIdRef.current) return;
+    const sessionId = session.id;
+    if (!pollingRef.current || !sessionId) return;
     
     try {
       const res = await callTool("ros2_stream_next", {
-        session_id: sessionIdRef.current,
+        session_id: sessionId,
         after_seq: seqRef.current,
       });
+      if (session.id !== sessionId) return; // the answer of a session that is gone
       const txt = extractFirstText(res);
       const obj: StreamResponse = JSON.parse(txt || "{}");
       
@@ -1101,13 +1097,7 @@ function App() {
         updateStatus(obj, true);
         pollingRef.current = false;
         logLine(`Stream error: ${obj.error}`);
-        if (sessionIdRef.current) {
-          try {
-            await callTool("ros2_stream_stop", { session_id: sessionIdRef.current });
-          } catch {
-            // Ignore stop errors; we'll still reset local state.
-          }
-        }
+        discardSession(sessionId);
         clearStreamState();
         return;
       }
@@ -1170,17 +1160,19 @@ function App() {
         }
       }
     } catch (e) {
+      if (session.id !== sessionId) return;
       updateStatus(e, true);
       logLine("Polling failed.");
     }
   }, [updateStatus, clearStreamState, logLine, updatePlotFields, appendPlotPoints]);
 
   const startPolling = useCallback(() => {
-    if (!sessionIdRef.current) return;
+    const sessionId = session.id;
+    if (!sessionId) return;
     if (pollingRef.current) return;
     pollingRef.current = true;
     const pollLoop = async () => {
-      if (!pollingRef.current) return;
+      if (!pollingRef.current || session.id !== sessionId) return;
       await pollOnce();
       if (pollingRef.current) {
         requestAnimationFrame(pollLoop);
@@ -1195,9 +1187,15 @@ function App() {
       return;
     }
 
-    // One start at a time: a second one would create a server session that nothing stops. If the selection
-    // changed in the meantime, the restart effects below replace the session once it is there.
-    if (startInFlightRef.current || goneRef.current) return;
+    // One session, one start at a time: a second one would create a server session that nothing stops. If the
+    // selection changed in the meantime, the restart effects below replace the session once it is there.
+    const generation = session.beginStart();
+    if (generation === null) {
+      // Only a start in flight takes over what an ignored auto-start asked for.
+      if (!session.starting) autoCollapseRef.current = false;
+      return;
+    }
+    let replacing = false;
 
     try {
       logLine(`Starting stream for ${topicName} (${modeRef.current})`);
@@ -1238,16 +1236,12 @@ function App() {
         params.target_fps = 20.0;
       }
 
-      startInFlightRef.current = true;
       const requestedMode = modeRef.current;
       const res = await callTool("ros2_stream_start", params);
       const txt = extractFirstText(res);
       const obj: StreamResponse = JSON.parse(txt || "{}");
-      // Read after the answer: an auto-start ignored while this one was in flight asked to collapse too.
-      const shouldAutoCollapse = autoCollapseRef.current;
-      autoCollapseRef.current = false;
       
-      if (goneRef.current) {
+      if (generation !== session.generation) {
         if (obj.session_id) discardSession(obj.session_id);
         return;
       }
@@ -1258,23 +1252,40 @@ function App() {
         return;
       }
 
-      sessionIdRef.current = obj.session_id || null;
+      // The view or the selection may have changed while the server was answering.
+      const view = modeRef.current;
+      const selectedNow = topicsRef.current.find((t) => t.name === selectedTopicRef.current);
+      if (streamKind !== (view === "plot" ? "message" : view) || !isTopicCompatible(selectedNow ?? null, view)) {
+        if (obj.session_id) discardSession(obj.session_id);
+        logLine("The view changed while the stream was starting: session stopped.");
+        if (view !== requestedMode && topicsRef.current.some((t) => isTopicCompatible(t, view))) {
+          replacing = true;
+          setReplaceFor(generation);
+        }
+        return;
+      }
+
+      session.hold(obj.session_id || null);
       seqRef.current = 0;
       setRunning(true);
       setPaused(false);
       currentStreamTopicRef.current = topicName;
       streamModeRef.current = requestedMode;
       updateStatus("Streaming.");
-      logLine(`Streaming session: ${sessionIdRef.current ?? "unknown"}`);
-      if (shouldAutoCollapse) {
+      logLine(`Streaming session: ${session.id ?? "unknown"}`);
+      // Read after the answer: an auto-start ignored while this one was in flight asked to collapse too.
+      if (autoCollapseRef.current) {
         setPanelCollapsed(true);
       }
       startPolling();
     } catch (e) {
+      if (generation !== session.generation) return;
       updateStatus(e, true);
       logLine("Stream start failed.");
     } finally {
-      startInFlightRef.current = false;
+      // Used up or failed, the auto-collapse must not reach a later start, except the replacement.
+      if (generation === session.generation && !replacing) autoCollapseRef.current = false;
+      session.endStart(generation);
     }
   }, [topics, updateStatus, startPolling, logLine]);
 
@@ -1288,13 +1299,15 @@ function App() {
   }, [running, selectedTopic, startStreamInternal, updateStatus]);
 
   const stopStreamInternal = useCallback(async () => {
-    if (!sessionIdRef.current) return;
+    const sessionId = session.id;
+    if (!sessionId) return;
     
     try {
       pollingRef.current = false;
-      const res = await callTool("ros2_stream_stop", { session_id: sessionIdRef.current });
+      const res = await callTool("ros2_stream_stop", { session_id: sessionId });
       const txt = extractFirstText(res);
       const obj = JSON.parse(txt || "{}");
+      if (session.id !== sessionId) return; // another session, or none, is held by now
       
       clearStreamState();
       updateStatus("Stopped.");
@@ -1304,15 +1317,33 @@ function App() {
         logLine("Stream stopped.");
       }
     } catch (e) {
+      if (session.id !== sessionId) return;
       updateStatus(e, true);
       logLine("Stop failed.");
     }
   }, [updateStatus, clearStreamState, logLine]);
 
   const stopStream = useCallback(async () => {
-    if (!running || !sessionIdRef.current) return;
+    if (!running || !session.id) return;
     await stopStreamInternal();
   }, [running, stopStreamInternal]);
+
+  const restartStream = useCallback(async () => {
+    const generation = session.generation;
+    if (restartInFlightRef.current === generation) return;
+    restartInFlightRef.current = generation;
+    await stopStreamInternal();
+    // Nothing more to do if the page was left while the stop was on its way.
+    if (generation === session.generation) {
+      if (session.id) {
+        // The stop failed: ask once more, so that the new session does not replace a live one.
+        discardSession(session.id);
+        clearStreamState();
+      }
+      if (selectedTopicRef.current) await startStreamInternal(selectedTopicRef.current);
+    }
+    if (restartInFlightRef.current === generation) restartInFlightRef.current = null;
+  }, [stopStreamInternal, startStreamInternal, clearStreamState]);
 
   const togglePause = useCallback(() => {
     if (!running) return;
@@ -1330,15 +1361,13 @@ function App() {
   // The server keeps a session until it is told to stop: stop it when the viewer goes away.
   useEffect(() => {
     const leave = () => {
-      goneRef.current = true;
       pollingRef.current = false;
-      if (sessionIdRef.current) discardSession(sessionIdRef.current);
+      autoCollapseRef.current = false;
+      session.leave();
       clearStreamState();
     };
     // A page restored from the back/forward cache comes back stopped, and may start again.
-    const comeBack = () => {
-      goneRef.current = false;
-    };
+    const comeBack = () => session.comeBack();
     window.addEventListener("pagehide", leave);
     window.addEventListener("pageshow", comeBack);
     return () => {
@@ -1488,33 +1517,30 @@ function App() {
 
   // Restart stream if the selected topic changes while running
   useEffect(() => {
-    if (!running || !sessionIdRef.current) return; // the session can be gone before this render's effect runs
+    if (!running || !session.id) return; // the session can be gone before this render's effect runs
     if (!selectedTopic) return;
     if (selectedTopic === currentStreamTopicRef.current) return;
-    if (restartInFlightRef.current) return;
-    restartInFlightRef.current = true;
-    const run = async () => {
-      await stopStreamInternal();
-      await startStreamInternal(selectedTopic);
-      restartInFlightRef.current = false;
-    };
-    run();
-  }, [selectedTopic, running, stopStreamInternal, startStreamInternal]);
+    restartStream();
+  }, [selectedTopic, running, restartStream]);
 
   useEffect(() => {
-    if (!running || !sessionIdRef.current) return; // the session can be gone before this render's effect runs
+    if (!running || !session.id) return; // the session can be gone before this render's effect runs
     if (!selectedTopic) return;
-    if (restartInFlightRef.current) return;
+    if (restartInFlightRef.current === session.generation) return;
     if (streamModeRef.current === mode) return;
-    restartInFlightRef.current = true;
-    const run = async () => {
-      logLine(`Mode changed: restarting stream (${streamModeRef.current ?? "none"} -> ${mode})`);
-      await stopStreamInternal();
-      await startStreamInternal(selectedTopic);
-      restartInFlightRef.current = false;
-    };
-    run();
-  }, [mode, running, selectedTopic, stopStreamInternal, startStreamInternal, logLine]);
+    logLine(`Mode changed: restarting stream (${streamModeRef.current ?? "none"} -> ${mode})`);
+    restartStream();
+  }, [mode, running, selectedTopic, restartStream, logLine]);
+
+  // A start whose view was left while it was in flight: start again once a topic of the new view is selected.
+  useEffect(() => {
+    if (replaceFor === null) return;
+    if (replaceFor === session.generation) {
+      if (!isTopicCompatible(topics.find((t) => t.name === selectedTopic) ?? null, mode)) return;
+      startStreamInternal(selectedTopic);
+    }
+    setReplaceFor(null);
+  }, [replaceFor, selectedTopic, mode, topics, startStreamInternal]);
 
   const plotControls = useMemo(() => {
     if (mode !== "plot") return undefined;
