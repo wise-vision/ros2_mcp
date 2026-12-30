@@ -433,6 +433,7 @@ async def test_sse_explicit_allowed_hosts_apply_to_a_wildcard_bind():
         assert (await good.post("/messages/", json=INIT)).status_code == 400
     async with _client(app, host="evil.example") as bad:
         assert await _sse_get_status(bad) == 421
+        assert (await bad.post("/messages/", json=INIT)).status_code == 421
 
 
 @async_test
@@ -546,6 +547,43 @@ async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect(hosti
                         tools = await session.list_tools()
             assert [t.name for t in tools.tools] == ["ping"]
         await anyio.sleep(0.5)  # let the server finish the closed request
+    finally:
+        server.should_exit = True
+        thread.join(timeout=10)
+        logging.getLogger("uvicorn.error").removeHandler(errors)
+    assert not errors.records, errors.records[0].getMessage()
+
+
+@async_test
+async def test_an_sse_stream_the_server_ends_is_not_logged_as_a_crash(monkeypatch):
+    """The other way round: the session ends while the client is still connected (as on
+    a server shutdown). The stream already is the response; nothing may follow it."""
+
+    async def ends_by_itself(_self, _read_stream, write_stream, *_args, **_kwargs):
+        await anyio.sleep(0.2)
+        await write_stream.aclose()  # what a real session does when it ends
+
+    monkeypatch.setattr(Server, "run", ends_by_itself)
+    port = _free_port()
+    app = await _sse_app_async(host="127.0.0.1", port=port)
+    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
+    errors = _Records()
+    logging.getLogger("uvicorn.error").addHandler(errors)
+    server = uvicorn.Server(config)
+    thread = threading.Thread(target=server.run, daemon=True)
+    thread.start()
+    try:
+        for _ in range(100):
+            if server.started:
+                break
+            time.sleep(0.05)
+        assert server.started, "uvicorn did not start"
+        async with httpx.AsyncClient() as client:
+            async with client.stream("GET", f"http://127.0.0.1:{port}/sse", timeout=5) as r:
+                assert r.status_code == 200
+                body = "".join([line async for line in r.aiter_lines()])
+        assert "/messages/" in body
+        await anyio.sleep(0.5)
     finally:
         server.should_exit = True
         thread.join(timeout=10)
