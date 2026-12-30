@@ -10,8 +10,9 @@
 
 import { render, ComponentChildren } from "preact";
 import { memo } from "preact/compat";
-import { useState, useEffect, useRef, useCallback, useMemo } from "preact/hooks";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback, useMemo } from "preact/hooks";
 import { callTool, extractFirstText } from "./mcp-bridge";
+import { createStreamSession, Reply, StreamState, Wanted } from "./stream-session";
 import { PointCloudViewer3D, PointCloudData } from "./PointCloudViewer3D";
 
 // Types
@@ -20,11 +21,7 @@ interface Topic {
   type: string;
 }
 
-interface StreamResponse {
-  session_id?: string;
-  error?: string;
-  available?: boolean;
-  seq?: number;
+interface StreamFrame extends Reply {
   message?: unknown;
   data?: string;
   mimeType?: string;
@@ -88,7 +85,7 @@ function configSignature(config?: ViewerConfig): string | null {
 }
 
 // Utility functions
-function modeForTopicType(type: string): Mode | null {
+function modeForTopicType(type: string): Exclude<Mode, "plot"> | null {
   if (type === "sensor_msgs/msg/Image" || type === "sensor_msgs/msg/CompressedImage") {
     return "image";
   }
@@ -102,6 +99,21 @@ function isTopicCompatible(topic: Topic | null, mode: Mode): boolean {
   if (!topic) return false;
   if (mode === "plot") return true;
   return modeForTopicType(topic.type) === mode;
+}
+
+/** What streaming `topic` in `view` asks of the server, or null if the view cannot show it. */
+function wantedStream(topic: Topic | undefined, view: Mode): Wanted | null {
+  if (!topic || !isTopicCompatible(topic, view)) return null;
+  const kind = view === "plot" ? "message" : view;
+  const params: Record<string, unknown> = { topic_name: topic.name, kind, qos_preset: "auto" };
+  if (kind === "image") params.jpeg_quality = 80;
+  if (kind === "message") params.target_fps = 20.0;
+  return { topic: topic.name, view, params };
+}
+
+/** A tool call as the stream session wants it: the parsed reply. */
+async function callJson(tool: string, args: Record<string, unknown>): Promise<Reply> {
+  return JSON.parse(extractFirstText(await callTool(tool, args)) || "{}");
 }
 
 function b64ToArrayBuffer(b64: string): ArrayBuffer {
@@ -293,8 +305,7 @@ const ControlPanel = memo(function ControlPanel({
   setSelectedTopic,
   mode,
   onModeChange,
-  running,
-  paused,
+  stream,
   onRefresh,
   onStart,
   onStop,
@@ -310,8 +321,7 @@ const ControlPanel = memo(function ControlPanel({
   setSelectedTopic: (t: string) => void;
   mode: Mode;
   onModeChange: (m: Mode) => void;
-  running: boolean;
-  paused: boolean;
+  stream: StreamState;
   onRefresh: () => void;
   onStart: () => void;
   onStop: () => void;
@@ -322,6 +332,7 @@ const ControlPanel = memo(function ControlPanel({
   onToggleCollapsed: () => void;
   extraControls?: ComponentChildren;
 }) {
+  const wanted = stream.wanted !== null;
   const filteredTopics =
     mode === "plot" ? topics : topics.filter((t) => modeForTopicType(t.type) === mode);
 
@@ -365,11 +376,11 @@ const ControlPanel = memo(function ControlPanel({
 
         <div class="row">
           <button class="primary" onClick={onRefresh}>Refresh topics</button>
-          <button class="primary" onClick={onStart} disabled={running}>Start</button>
+          <button class="primary" onClick={onStart} disabled={wanted && stream.state !== "starting"}>Start</button>
         </div>
         <div class="row">
-          <button class="danger" onClick={onStop} disabled={!running}>Stop</button>
-          <button onClick={onPause} disabled={!running}>{paused ? "Resume" : "Pause"}</button>
+          <button class="danger" onClick={onStop} disabled={!wanted}>Stop</button>
+          <button onClick={onPause} disabled={stream.state !== "streaming"}>{stream.paused ? "Resume" : "Pause"}</button>
         </div>
 
         {extraControls}
@@ -707,8 +718,7 @@ function App() {
   const [topics, setTopics] = useState<Topic[]>([]);
   const [selectedTopic, setSelectedTopic] = useState("");
   
-  const [running, setRunning] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const [stream, setStream] = useState<StreamState>({ state: "stopped", wanted: null, paused: false });
   const [status, setStatus] = useState("");
   const [isError, setIsError] = useState(false);
   const [panelCollapsed, setPanelCollapsed] = useState(false);
@@ -719,8 +729,6 @@ function App() {
   const autoStartRef = useRef(false);
   const autoCollapseRef = useRef(false);
   const userSelectedRef = useRef(false);
-  const restartInFlightRef = useRef(false);
-  const currentStreamTopicRef = useRef<string>("");
   const configFetchRef = useRef(false);
   const lastConfigSigRef = useRef<string | null>(configSignature(embeddedConfig));
   
@@ -742,7 +750,6 @@ function App() {
   const plotHasConfigRef = useRef(false);
   const userModeRef = useRef(false);
   const [debugLines, setDebugLines] = useState<string[]>([]);
-  const streamModeRef = useRef<Mode | null>(null);
   const plotLogStateRef = useRef<{ lastMs: number; count: number }>({ lastMs: 0, count: 0 });
   const plotConfigTopicRef = useRef<string | null>(null);
   const [plotMaxPoints, setPlotMaxPoints] = useState<number>(PLOT_MAX_POINTS);
@@ -750,16 +757,6 @@ function App() {
   const plotMaxPointsRef = useRef<number>(PLOT_MAX_POINTS);
   const plotWindowSecRef = useRef<number>(0);
 
-  // Refs for streaming
-  const sessionIdRef = useRef<string | null>(null);
-  const seqRef = useRef(0);
-  const pollingRef = useRef(false);
-  const modeRef = useRef<Mode>(mode);
-
-  // Keep modeRef in sync
-  useEffect(() => {
-    modeRef.current = mode;
-  }, [mode]);
   useEffect(() => {
     selectedPathsRef.current = selectedPaths;
   }, [selectedPaths]);
@@ -773,12 +770,12 @@ function App() {
     plotWindowSecRef.current = plotWindowSec;
   }, [plotWindowSec]);
   useEffect(() => {
-    if (modeRef.current === "plot") return;
+    if (mode === "plot") return;
     if (userModeRef.current) return;
     if (!selectedTopic) return;
     const selected = topics.find((t) => t.name === selectedTopic);
     const nextMode = selected ? modeForTopicType(selected.type) : null;
-    if (nextMode && nextMode !== modeRef.current) {
+    if (nextMode && nextMode !== mode) {
       setMode(nextMode);
     }
   }, [selectedTopic, topics]);
@@ -846,15 +843,6 @@ function App() {
     }
   }, [applyRemoteConfig]);
 
-  const clearStreamState = useCallback(() => {
-    sessionIdRef.current = null;
-    seqRef.current = 0;
-    setRunning(false);
-    setPaused(false);
-    currentStreamTopicRef.current = "";
-    streamModeRef.current = null;
-  }, []);
-
   const resetPlotState = useCallback(() => {
     plotFieldSetRef.current = new Set();
     setPlotFields([]);
@@ -921,16 +909,6 @@ function App() {
     setPlotSeries((prev) => prev.map((s) => ({ ...s, points: [] })));
     plotBaseTimeRef.current = null;
   }, []);
-
-  const updatePlotFields = useCallback((msg: unknown) => {
-    const streamTopic = currentStreamTopicRef.current;
-    if (streamTopic && streamTopic !== selectedTopic) {
-      return;
-    }
-    const paths: string[] = [];
-    collectNumericPaths(msg, "", paths, 0);
-    mergePlotFields(paths);
-  }, [mergePlotFields, selectedTopic]);
 
   const appendPlotPoints = useCallback((msg: unknown, stamp?: { sec: number; nanosec: number }) => {
     const selected = selectedPathsRef.current;
@@ -1076,233 +1054,127 @@ function App() {
     }
   }, [updateStatus, logLine]);
 
-  const pollOnce = useCallback(async () => {
-    if (!pollingRef.current || !sessionIdRef.current) return;
-    
-    try {
-      const res = await callTool("ros2_stream_next", {
-        session_id: sessionIdRef.current,
-        after_seq: seqRef.current,
-      });
-      const txt = extractFirstText(res);
-      const obj: StreamResponse = JSON.parse(txt || "{}");
-      
-      if (obj.error) {
-        updateStatus(obj, true);
-        pollingRef.current = false;
-        logLine(`Stream error: ${obj.error}`);
-        if (sessionIdRef.current) {
-          try {
-            await callTool("ros2_stream_stop", { session_id: sessionIdRef.current });
-          } catch {
-            // Ignore stop errors; we'll still reset local state.
-          }
-        }
-        clearStreamState();
-        return;
+  const showFrame = useCallback((reply: Reply, { view }: Wanted) => {
+    const frame = reply as StreamFrame;
+    if (view === "image") {
+      if (frame.data && frame.mimeType) {
+        setImageSrc(`data:${frame.mimeType};base64,${frame.data}`);
       }
-      
-      if (!obj.available) {
-        return;
+    } else if (view === "pointcloud") {
+      if (frame.positionsF32B64) {
+        const posBuf = b64ToArrayBuffer(frame.positionsF32B64);
+        const positions = new Float32Array(posBuf);
+        let colors: Float32Array | undefined;
+        if (frame.colorsF32B64) {
+          const colorBuf = b64ToArrayBuffer(frame.colorsF32B64);
+          colors = new Float32Array(colorBuf);
+        }
+        setPointCloudData({
+          positions,
+          colors,
+          pointCount: frame.pointCount || positions.length / 3,
+          frame_id: frame.frame_id,
+        });
       }
-      
-      seqRef.current = obj.seq || seqRef.current;
-
-      if (modeRef.current === "image") {
-        if (obj.data && obj.mimeType) {
-          setImageSrc(`data:${obj.mimeType};base64,${obj.data}`);
-        }
-      } else if (modeRef.current === "pointcloud") {
-        if (obj.positionsF32B64) {
-          const posBuf = b64ToArrayBuffer(obj.positionsF32B64);
-          const positions = new Float32Array(posBuf);
-          let colors: Float32Array | undefined;
-          if (obj.colorsF32B64) {
-            const colorBuf = b64ToArrayBuffer(obj.colorsF32B64);
-            colors = new Float32Array(colorBuf);
-          }
-          setPointCloudData({
-            positions,
-            colors,
-            pointCount: obj.pointCount || positions.length / 3,
-            frame_id: obj.frame_id,
-          });
-        }
-      } else {
-        if (obj.message !== undefined) {
-          const normalized = normalizePlotMessage(obj.message);
-          updatePlotFields(normalized);
-          appendPlotPoints(normalized, obj.stamp);
-          const selected = selectedPathsRef.current;
-          if (selected.length > 0) {
-            const now = performance.now();
-            const lastState = plotLogStateRef.current;
-            if (lastState.count < 5 || now - lastState.lastMs > 1000) {
-              const samples = selected.slice(0, 4).map((path) => {
-                const raw = getValueByPath(normalized, path);
-                const num = toNumber(raw);
-                if (num !== null) {
-                  return `${path}=${num.toFixed(4)}`;
-                }
-                if (raw === null || raw === undefined) {
-                  return `${path}=null`;
-                }
-                return `${path}=${String(raw)}`;
-              });
-              logLine(`Plot sample: ${samples.join(", ")}`);
-              const anyNonNull = samples.some((s) => !s.endsWith("=null"));
-              if (!anyNonNull) {
-                logLine(`Plot raw: ${summarizePlotMessage(obj.message)}`);
-              }
-              plotLogStateRef.current = { lastMs: now, count: lastState.count + 1 };
+    } else if (frame.message !== undefined) {
+      const normalized = normalizePlotMessage(frame.message);
+      const paths: string[] = [];
+      collectNumericPaths(normalized, "", paths, 0);
+      mergePlotFields(paths);
+      appendPlotPoints(normalized, frame.stamp);
+      const selected = selectedPathsRef.current;
+      if (selected.length > 0) {
+        const now = performance.now();
+        const lastState = plotLogStateRef.current;
+        if (lastState.count < 5 || now - lastState.lastMs > 1000) {
+          const samples = selected.slice(0, 4).map((path) => {
+            const raw = getValueByPath(normalized, path);
+            const num = toNumber(raw);
+            if (num !== null) {
+              return `${path}=${num.toFixed(4)}`;
             }
+            if (raw === null || raw === undefined) {
+              return `${path}=null`;
+            }
+            return `${path}=${String(raw)}`;
+          });
+          logLine(`Plot sample: ${samples.join(", ")}`);
+          const anyNonNull = samples.some((s) => !s.endsWith("=null"));
+          if (!anyNonNull) {
+            logLine(`Plot raw: ${summarizePlotMessage(frame.message)}`);
           }
+          plotLogStateRef.current = { lastMs: now, count: lastState.count + 1 };
         }
       }
-    } catch (e) {
-      updateStatus(e, true);
-      logLine("Polling failed.");
     }
-  }, [updateStatus, clearStreamState, logLine]);
+  }, [mergePlotFields, appendPlotPoints, logLine]);
 
-  const startPolling = useCallback(() => {
-    if (!sessionIdRef.current) return;
-    if (pollingRef.current) return;
-    pollingRef.current = true;
-    const pollLoop = async () => {
-      if (!pollingRef.current) return;
-      await pollOnce();
-      if (pollingRef.current) {
-        requestAnimationFrame(pollLoop);
-      }
-    };
-    pollLoop();
-  }, [pollOnce]);
+  // Every start and stop happens in here. Its callbacks must not depend on the render that created it.
+  const [session] = useState(() =>
+    createStreamSession({
+      call: callJson,
+      nextFrame: (poll) => requestAnimationFrame(poll),
+      onState: (next) => {
+        setStream(next);
+        if (next.wanted && next.state === "streaming" && autoCollapseRef.current) setPanelCollapsed(true);
+        // Used up, or the stream failed or was stopped: it must not reach a later start.
+        if (!next.wanted || next.state === "streaming") autoCollapseRef.current = false;
+      },
+      onFrame: showFrame,
+      onError: (error) => updateStatus(error, error !== null),
+      log: logLine,
+    })
+  );
 
-  const startStreamInternal = useCallback(async (topicName: string) => {
-    if (!topicName) {
+  /** Want the selected topic. False if it cannot be streamed, or the page has been left. */
+  const startStream = useCallback(() => {
+    const topic = topics.find((t) => t.name === selectedTopic);
+    if (!topic) {
       updateStatus("Pick a topic first.", true);
-      return;
+      return false;
     }
-
-    const shouldAutoCollapse = autoCollapseRef.current;
-    autoCollapseRef.current = false;
-
-    try {
-      logLine(`Starting stream for ${topicName} (${modeRef.current})`);
-      const selected = topics.find((t) => t.name === topicName);
-      const inferredMode = selected ? modeForTopicType(selected.type) : null;
-      let streamKind: "image" | "pointcloud" | "message";
-
-      if (modeRef.current === "plot") {
-        streamKind = "message";
-        if (plotTopicRef.current !== topicName) {
-          plotTopicRef.current = topicName;
+    let view = mode;
+    if (view !== "plot") {
+      const inferred = modeForTopicType(topic.type);
+      if (!inferred) {
+        updateStatus("Unsupported topic type for the current view.", true);
+        return false;
+      }
+      if (inferred !== view) {
+        if (userModeRef.current) {
+          updateStatus("Selected topic does not match the chosen view mode.", true);
+          return false;
         }
-      } else {
-        if (!inferredMode) {
-          updateStatus("Unsupported topic type for the current view.", true);
-          return;
-        }
-        if (inferredMode !== modeRef.current) {
-          if (userModeRef.current) {
-            updateStatus("Selected topic does not match the chosen view mode.", true);
-            return;
-          }
-          modeRef.current = inferredMode;
-          setMode(inferredMode);
-        }
-        streamKind = inferredMode;
+        view = inferred;
+        setMode(inferred);
       }
-
-      const params: Record<string, unknown> = {
-        topic_name: topicName,
-        kind: streamKind,
-        qos_preset: "auto",
-      };
-
-      if (streamKind === "image") {
-        params.jpeg_quality = 80;
-      } else if (streamKind === "message") {
-        params.target_fps = 20.0;
-      }
-
-      const res = await callTool("ros2_stream_start", params);
-      const txt = extractFirstText(res);
-      const obj: StreamResponse = JSON.parse(txt || "{}");
-      
-      if (obj.error) {
-        updateStatus(obj, true);
-        logLine(`Stream start error: ${obj.error}`);
-        return;
-      }
-
-      sessionIdRef.current = obj.session_id || null;
-      seqRef.current = 0;
-      setRunning(true);
-      setPaused(false);
-      currentStreamTopicRef.current = topicName;
-      streamModeRef.current = modeRef.current;
-      updateStatus("Streaming.");
-      logLine(`Streaming session: ${sessionIdRef.current ?? "unknown"}`);
-      if (shouldAutoCollapse) {
-        setPanelCollapsed(true);
-      }
-      startPolling();
-    } catch (e) {
-      updateStatus(e, true);
-      logLine("Stream start failed.");
     }
-  }, [topics, updateStatus, startPolling, logLine]);
+    logLine(`Starting stream for ${selectedTopic} (${view})`);
+    return session.want(wantedStream(topic, view));
+  }, [topics, selectedTopic, mode, session, updateStatus, logLine]);
 
-  const startStream = useCallback(async () => {
-    if (running) return;
-    if (!selectedTopic) {
-      updateStatus("Pick a topic first.", true);
-      return;
-    }
-    await startStreamInternal(selectedTopic);
-  }, [running, selectedTopic, startStreamInternal, updateStatus]);
-
-  const stopStreamInternal = useCallback(async () => {
-    if (!sessionIdRef.current) return;
-    
-    try {
-      pollingRef.current = false;
-      const res = await callTool("ros2_stream_stop", { session_id: sessionIdRef.current });
-      const txt = extractFirstText(res);
-      const obj = JSON.parse(txt || "{}");
-      
-      clearStreamState();
-      updateStatus("Stopped.");
-      if (obj?.error) {
-        logLine(`Stop error: ${obj.error}`);
-      } else {
-        logLine("Stream stopped.");
-      }
-    } catch (e) {
-      updateStatus(e, true);
-      logLine("Stop failed.");
-    }
-  }, [updateStatus, clearStreamState, logLine]);
-
-  const stopStream = useCallback(async () => {
-    if (!running || !sessionIdRef.current) return;
-    await stopStreamInternal();
-  }, [running, stopStreamInternal]);
+  const stopStream = useCallback(() => {
+    updateStatus(null);
+    session.want(null);
+  }, [session, updateStatus]);
 
   const togglePause = useCallback(() => {
-    if (!running) return;
-    setPaused((p) => {
-      const next = !p;
-      if (next) {
-        pollingRef.current = false;
-      } else {
-        startPolling();
-      }
-      return next;
-    });
-  }, [running, startPolling]);
+    session.setPaused(!stream.paused);
+  }, [session, stream.paused]);
+
+  // The server keeps a session until it is told to stop: stop it when the viewer goes away.
+  useEffect(() => {
+    const leave = () => session.leave();
+    // A page restored from the back/forward cache comes back stopped, and may start again.
+    const comeBack = () => session.comeBack();
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", comeBack);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("pageshow", comeBack);
+      leave();
+    };
+  }, [session]);
 
   // Initial topic refresh
   useEffect(() => {
@@ -1354,26 +1226,31 @@ function App() {
     setSelectedTopic(topic);
   }, []);
 
-  // Keep selection on supported topics (prefer configured topic/type when empty)
-  useEffect(() => {
+  // The topic to show: the selected one while the view supports it, else a configured or compatible one.
+  const pickTopic = () => {
     const selected = selectedTopic ? topics.find((t) => t.name === selectedTopic) : null;
-    const selectedValid = isTopicCompatible(selected, mode);
+    const selectedValid = isTopicCompatible(selected ?? null, mode);
     if (!selectedValid) {
       userSelectedRef.current = false;
     }
     if (!userSelectedRef.current && viewerConfig?.topicName) {
-      const desired = topics.find((t) => t.name === viewerConfig.topicName)?.name;
-      if (desired && desired !== selectedTopic) {
-        setSelectedTopic(desired);
-        return;
+      const desired = topics.find((t) => t.name === viewerConfig.topicName);
+      // The configured topic, if this view can show it or will follow its type. A view the user chose stays.
+      // (Returning a topic that is then replaced again would spin the layout effect below.)
+      const type = desired ? modeForTopicType(desired.type) : null;
+      const kind = viewerConfig.preferredKind ?? "auto";
+      const follows = !userModeRef.current && type !== null && (kind === "auto" || kind === type);
+      if (desired && (follows || isTopicCompatible(desired, mode))) {
+        return desired.name;
       }
     }
     if (selectedValid) {
-      return;
+      return selectedTopic;
     }
     let preferred: string | undefined;
     if (!preferred) {
-      const kind = viewerConfig?.preferredKind;
+      const configured = viewerConfig?.preferredKind;
+      const kind = !userModeRef.current || configured === mode ? configured : undefined;
       if (kind === "image") {
         preferred = topics.find((t) => modeForTopicType(t.type) === "image")?.name;
       } else if (kind === "pointcloud") {
@@ -1389,7 +1266,18 @@ function App() {
         preferred = topics.find((t) => modeForTopicType(t.type) === mode)?.name;
       }
     }
-    setSelectedTopic(preferred || "");
+    return preferred || "";
+  };
+
+  // A layout effect: the wanted stream must follow the view before the server's next answer is handled.
+  useLayoutEffect(() => {
+    const next = pickTopic();
+    if (next !== selectedTopic) setSelectedTopic(next);
+    if (!session.wanted) return;
+    const wanted = wantedStream(topics.find((t) => t.name === next), mode);
+    if (wanted) session.want(wanted);
+    // Only a view switch ends the stream for lack of a topic, not a topic list that is empty for a moment.
+    else if (session.wanted.view !== mode && !topics.some((t) => isTopicCompatible(t, mode))) session.want(null);
   }, [topics, selectedTopic, viewerConfig, mode]);
 
   useEffect(() => {
@@ -1433,44 +1321,10 @@ function App() {
     if (!viewerConfig?.autoStart) return;
     if (autoStartRef.current) return;
     if (!selectedTopic) return;
-    if (running) {
-      autoStartRef.current = true;
-      return;
-    }
     autoStartRef.current = true;
-    autoCollapseRef.current = true;
-    startStream();
-  }, [viewerConfig, selectedTopic, running, startStream]);
-
-  // Restart stream if the selected topic changes while running
-  useEffect(() => {
-    if (!running) return;
-    if (!selectedTopic) return;
-    if (selectedTopic === currentStreamTopicRef.current) return;
-    if (restartInFlightRef.current) return;
-    restartInFlightRef.current = true;
-    const run = async () => {
-      await stopStreamInternal();
-      await startStreamInternal(selectedTopic);
-      restartInFlightRef.current = false;
-    };
-    run();
-  }, [selectedTopic, running, stopStreamInternal, startStreamInternal]);
-
-  useEffect(() => {
-    if (!running) return;
-    if (!selectedTopic) return;
-    if (restartInFlightRef.current) return;
-    if (streamModeRef.current === mode) return;
-    restartInFlightRef.current = true;
-    const run = async () => {
-      logLine(`Mode changed: restarting stream (${streamModeRef.current ?? "none"} -> ${mode})`);
-      await stopStreamInternal();
-      await startStreamInternal(selectedTopic);
-      restartInFlightRef.current = false;
-    };
-    run();
-  }, [mode, running, selectedTopic, stopStreamInternal, startStreamInternal, logLine]);
+    if (stream.state === "streaming") return;
+    if (startStream()) autoCollapseRef.current = true;
+  }, [viewerConfig, selectedTopic, stream.state, startStream]);
 
   const plotControls = useMemo(() => {
     if (mode !== "plot") return undefined;
@@ -1529,8 +1383,7 @@ function App() {
           setSelectedTopic={handleUserSelectTopic}
           mode={mode}
           onModeChange={handleModeChange}
-          running={running}
-          paused={paused}
+          stream={stream}
           onRefresh={refreshTopics}
           onStart={startStream}
           onStop={stopStream}
@@ -1547,7 +1400,7 @@ function App() {
           ) : mode === "pointcloud" ? (
             <PointCloudViewer3D data={pointCloudData} pointSize={0.01} />
           ) : (
-            <PlotViewer series={plotSeries} paused={paused} />
+            <PlotViewer series={plotSeries} paused={stream.paused} />
           )}
         </section>
       </main>

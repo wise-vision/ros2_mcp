@@ -33,9 +33,15 @@ function getBridge(): MCPBridge | null {
 // Listen for postMessage responses
 if (typeof window !== "undefined") {
   window.addEventListener("message", (ev: MessageEvent) => {
+    // Only the window we post requests to may answer. An MCP App is not told its host's origin, so there is
+    // no origin to check against. (As the top window, `window.parent` is the app's own window.)
+    // A detached frame has no parent: then a message without a source must not match it.
+    if (!ev.source || ev.source !== window.parent) return;
     const msg = ev.data;
     if (!msg || typeof msg !== "object") return;
     if (msg.jsonrpc !== "2.0" || msg.id == null) return;
+    // A request is not a reply: the host's own requests, and as the top window our own, arrive here too.
+    if (msg.method !== undefined) return;
     const p = pending.get(msg.id);
     if (!p) return;
     pending.delete(msg.id);
@@ -47,6 +53,17 @@ if (typeof window !== "undefined") {
   });
 }
 
+const ANSWER_TIMEOUT_MS = 8000;
+const NO_ANSWER = { message: "Timeout waiting for host response." };
+
+/** The host's own bridge may have no time limit: a call that is never answered must fail here too. */
+function withTimeout(answer: Promise<unknown>): Promise<unknown> {
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => reject(NO_ANSWER), ANSWER_TIMEOUT_MS);
+    answer.then(resolve, reject).finally(() => clearTimeout(timer));
+  });
+}
+
 function rpcRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const id = rpcId++;
@@ -55,9 +72,9 @@ function rpcRequest(method: string, params: Record<string, unknown>): Promise<un
     setTimeout(() => {
       if (pending.has(id)) {
         pending.delete(id);
-        reject({ message: "Timeout waiting for host response." });
+        reject(NO_ANSWER);
       }
-    }, 8000);
+    }, ANSWER_TIMEOUT_MS);
   });
 }
 
@@ -66,10 +83,10 @@ export async function callTool(name: string, args: Record<string, unknown> = {})
   const bridge = getBridge();
   if (bridge) {
     if (typeof bridge.callTool === "function") {
-      return await bridge.callTool({ name, arguments: finalArgs });
+      return await withTimeout(bridge.callTool({ name, arguments: finalArgs }));
     }
     if (typeof bridge.tools?.call === "function") {
-      return await bridge.tools.call(name, finalArgs);
+      return await withTimeout(bridge.tools.call(name, finalArgs));
     }
   }
   return await rpcRequest("tools/call", { name, arguments: finalArgs });

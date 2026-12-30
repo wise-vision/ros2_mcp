@@ -138,6 +138,16 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   waited forever.
 - Action calls no longer leave an action client behind on every call.
 - The viewer-only tools now reach the client with their `ui_only` mark in `_meta`.
+- The ROS 2 Viewer App no longer leaves stream sessions running on the server:
+  - a double click on **Start**, or auto-start plus a click, creates one session instead of two;
+  - the live session is stopped when the viewer is closed or its page is left. This is best-effort: a host that
+    removes the app's frame at once may not pass the request on.
+- The ROS 2 Viewer App collects plot fields from the streamed messages (they were all discarded). Switching the
+  view, also while a stream is starting, restarts the stream with a topic of the new view, or stops it if there
+  is none. A view you chose is no longer overridden by the configured topic or kind.
+- In the ROS 2 Viewer App, **Stop** also works while a stream is starting or restarting, and nothing starts again
+  behind it. A stop that fails is tried once more; if that fails too, the viewer shows the error and is stopped.
+- The ROS 2 Viewer App accepts tool replies only from its host window, no longer from any window that posts one.
 
 ## 2610 (2026-09-29)
 
