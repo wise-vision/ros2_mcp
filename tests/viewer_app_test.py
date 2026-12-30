@@ -21,6 +21,7 @@ the last config again. Two properties:
   and SSE serve many sessions from one process).
 """
 
+import gc
 import json
 import re
 from types import SimpleNamespace
@@ -65,7 +66,8 @@ def test_topic_name_cannot_end_the_config_script(value):
     payload = _config_script_payload(ros2_viewer_app.get_viewer_html(config))
     assert payload.endswith(";")
     assert json.loads(payload[:-1]) == config
-    assert "<!--" not in payload
+    # Any of these raw would let some HTML or JavaScript parser read the value as markup.
+    assert not set("<>&\u2028\u2029") & set(payload)
 
 
 class _Session:
@@ -109,6 +111,28 @@ def test_a_session_does_not_see_another_sessions_viewer_config():
         request_ctx.reset(token)
 
 
+def test_reading_the_page_does_not_undo_a_newer_config(monkeypatch):
+    """resources/read runs on the event loop, the viewer tool in a worker thread. A read that
+    started before a tool call must not write the older config back."""
+    ROS2ViewerApp().run_tool({"topic_name": "/old"})
+    real_get = ros2_viewer_app.get_last_viewer_config
+
+    def get_then_tool_call():
+        config = real_get()
+        monkeypatch.setattr(ros2_viewer_app, "get_last_viewer_config", real_get)
+        ROS2ViewerApp().run_tool({"topic_name": "/new"})
+        return config
+
+    monkeypatch.setattr(ros2_viewer_app, "get_last_viewer_config", get_then_tool_call)
+    _resource_html()
+    assert _viewer_config_tool()["topicName"] == "/new"
+
+
+def test_a_config_that_is_not_json_is_not_kept():
+    ros2_viewer_app.get_viewer_html({"topicName": object()})
+    assert ros2_viewer_app._stored_config_count() == 0
+
+
 def test_config_of_a_closed_session_is_dropped():
     a = _Session()
     token = _in_session(a)
@@ -118,8 +142,6 @@ def test_config_of_a_closed_session_is_dropped():
         request_ctx.reset(token)
     assert ros2_viewer_app._stored_config_count() == 1
     del a
-    import gc
-
     gc.collect()
     assert ros2_viewer_app._stored_config_count() == 0
 
@@ -171,3 +193,5 @@ def test_two_real_mcp_sessions_keep_their_own_viewer_config():
         assert cfg_b["topicName"] == "/b/lidar"
 
     anyio.run(scenario)
+    gc.collect()
+    assert ros2_viewer_app._stored_config_count() == 0, "a closed real session kept its config"
