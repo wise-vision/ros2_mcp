@@ -52,8 +52,12 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
 
 ### Fixed
-- `ros2_topic_subscribe` now gives a new subscription time to discover publishers before its
-  receive window starts and reports the discovery wait and publisher count (#71).
+- `ros2_topic_subscribe` and `ros2_subscribe_multiple_topics` now give a new subscription time to connect to
+  publishers before its receive window starts, and report the discovery wait and publisher count (#71; builds on
+  #89 by @onlyslime). A publisher that appears after the call starts is matched with its own QoS (best effort,
+  latched). On Humble, the window no longer ends before the subscription had a chance to connect. Topics
+  subscribed together wait in parallel. `MCP_ROS_SUBSCRIBE_DISCOVERY_SEC` (default 5, `0` = no wait) limits the
+  wait.
 - `ros2_topic_publish` no longer creates a ROS node for every publish (a stop message included). It created
   and destroyed a temporary node only to read the QoS of the topic's subscribers, blocking the event loop while
   it did. It now asks the server's own node, with the same answer (400 of 400 comparisons). Measured on a loaded

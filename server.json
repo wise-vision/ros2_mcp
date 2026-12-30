@@ -65,7 +65,13 @@
         },
         {
           "name": "MCP_ROS_DISCOVERY_TIMEOUT_SEC",
-          "description": "Maximum seconds for discovery warm-up and separately for each topic subscription",
+          "description": "Max time (seconds) to wait during discovery warm-up",
+          "isRequired": false,
+          "value": "5.0"
+        },
+        {
+          "name": "MCP_ROS_SUBSCRIBE_DISCOVERY_SEC",
+          "description": "Max time (seconds) a new topic subscription waits for a publisher before its receive window starts (0 = no wait)",
           "isRequired": false,
           "value": "5.0"
         },
