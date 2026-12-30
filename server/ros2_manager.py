@@ -202,6 +202,10 @@ def _private_node(server_node):
 @contextlib.contextmanager
 def _action_client(node, action_cls, action_name):
     """An action client that is destroyed afterwards: ``destroy_node`` does not do that."""
+    if os.environ.get("ROS_DISTRO") == "humble":
+        # Later distros apply remappings to action names, Humble does not. The goal must go where
+        # _action_entity sends the cancel, on every distro.
+        action_name = node.resolve_service_name(action_name)
     client = ActionClient(node, action_cls, action_name)
     try:
         yield client
@@ -1731,6 +1735,8 @@ class _MCPStreamSession:
     ) -> dict:
         if timeout_sec is not None and not _is_positive_finite(timeout_sec):
             return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
+        if not _is_positive_finite(wait_for_service_sec):
+            return {"error": f"wait_for_service_sec must be a positive finite number, got {wait_for_service_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1814,6 +1820,8 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
+        if not math.isfinite(duration_sec):
+            return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             parts = (action_type or "").split("/")
             if len(parts) == 3:
@@ -1894,6 +1902,8 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
+        if not math.isfinite(duration_sec):
+            return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             from action_msgs.msg import GoalStatusArray
 
