@@ -11,7 +11,8 @@
 """Generate ROS2 MCP tool reference docs from the REAL tool registry.
 
 Imports ``server.server`` (which registers every tool handler at import time
-via ``add_tool_handler``) and reads ``server.server.tool_handlers``. Each
+via ``add_tool_handler``) and reads ``server.server.all_tool_handlers()``, so
+the docs list every tool, also one this environment cannot offer. Each
 handler's ``get_tool_description()`` is pure metadata, so no ROS graph is
 needed, but importing the server pulls in ``rclpy``: run inside a sourced
 ROS 2 (Jazzy) environment. See docs/generated/README.md.
@@ -59,7 +60,7 @@ RELEASE_MATCH = [arg for glob in RELEASE_GLOBS for arg in ("--match", glob)]  # 
 
 
 def load_registry() -> Mapping[str, Any]:
-    """Import the real server module and return its tool handler registry."""
+    """Import the real server module and return every tool handler it knows."""
     # Deterministic output: never load optional custom prompt plugins.
     os.environ["MCP_CUSTOM_PROMPTS"] = "false"
     os.environ["MCP_PROMPTS_LOCAL"] = "false"
@@ -72,7 +73,7 @@ def load_registry() -> Mapping[str, Any]:
         import server.server as srv  # noqa: WPS433
     finally:
         sys.argv = saved_argv
-    return srv.tool_handlers
+    return srv.all_tool_handlers()
 
 
 def load_is_mutating() -> Callable[[str], bool] | None:

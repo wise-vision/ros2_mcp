@@ -90,6 +90,9 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 - `sensor_msgs/CompressedImage` data is decoded only as JPEG or PNG. Before, whoever published on a topic could make
   the server run any image decoder Pillow has. Other formats (`compressed_image_transport`'s `tiff` included) now
   return an error that names the accepted formats.
+- `ros2_get_messages_stored_in_influx_data_base` is listed only where the `lora_msgs` package (WiseVision Data Black
+  Box) is installed; before, it answered `No module named 'lora_msgs'`. Calling it without the package now says what
+  is missing. The Docker images contain the package and keep the tool (#70).
 
 ## 2610 (2026-09-29)
 

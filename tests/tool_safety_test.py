@@ -21,6 +21,17 @@ import pytest
 
 from server import server as srv
 from server import tool_safety
+from server import tools_ros2
+
+
+@pytest.fixture(autouse=True)
+def _every_dependency_installed(monkeypatch):
+    """The classification covers every tool, also the history tool where lora_msgs is missing."""
+    monkeypatch.setattr(tools_ros2.ROS2GetMessages, "unavailable_reason", lambda self: None)
+    srv.configure_tools(read_only=False)
+    yield
+    monkeypatch.undo()
+    srv.configure_tools(read_only=False)
 
 
 @pytest.fixture(autouse=True)

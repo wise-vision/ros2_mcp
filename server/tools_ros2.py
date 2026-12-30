@@ -17,6 +17,7 @@ from mcp.types import (
     LoggingLevel,
 )
 
+import importlib.util
 import json
 import threading
 
@@ -269,6 +270,20 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
 class ROS2GetMessages(toolhandler.ToolHandler):
     def __init__(self):
         super().__init__("ros2_get_messages_stored_in_influx_data_base")
+
+    def unavailable_reason(self) -> str | None:
+        # find_spec only locates the module: cheap enough for start-up.
+        try:
+            spec = importlib.util.find_spec("lora_msgs.srv")
+        except Exception:  # no lora_msgs at all, or one that fails on import
+            spec = None
+        if spec is not None and spec.origin:  # a bare source directory has no origin
+            return None
+        return (
+            f"{self.name} needs the lora_msgs package from the WiseVision Data Black Box "
+            "(https://github.com/wise-vision/wisevision_data_black_box), which is not available here. "
+            "Build and source it, then restart the server."
+        )
 
     def get_tool_description(self):
         return Tool(
