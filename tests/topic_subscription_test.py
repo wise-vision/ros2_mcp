@@ -74,7 +74,7 @@ def test_topic_subscription_window(
         if source == "matched"
         else object()
     )
-    monkeypatch.setenv("MCP_ROS_DISCOVERY_TIMEOUT_SEC", "0.55")
+    monkeypatch.setenv("MCP_ROS_SUBSCRIBE_DISCOVERY_SEC", "0.55")
     monkeypatch.setattr(time, "time", lambda: now)
     monkeypatch.setattr(time, "monotonic", lambda: now)
     result = manager.subscribe_topic("/pose", duration=duration, message_limit=1)

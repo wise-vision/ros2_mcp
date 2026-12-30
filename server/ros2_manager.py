@@ -130,6 +130,113 @@ async def _wait_for_acknowledgment(pub) -> bool:
         return False
 
 
+# Without Subscription.get_publisher_count (Humble): time to connect once a publisher is visible.
+_SUBSCRIBE_SETTLE_SEC = 1.0
+
+
+class TopicReceiver:
+    """One new subscription: connect it within the discovery limit, then receive for the window."""
+
+    def __init__(self, get_qos, node, msg_class, topic_name, duration, message_limit):
+        self._get_qos = get_qos
+        self._node = node
+        self._msg_class = msg_class
+        self._topic_name = topic_name
+        self._duration = duration
+        self._message_limit = message_limit
+        self.received: list[Any] = []
+        self.done = False
+        self.publisher_count: int | None = None
+        self._subscription = None
+        self._qos_key = None
+        self._ready_at = None
+
+        limit = _parse_env_float("MCP_ROS_SUBSCRIBE_DISCOVERY_SEC", 5.0)
+        self._start = time.monotonic()
+        self._discovery_end = self._start + (max(0.0, limit) if math.isfinite(limit) else 5.0)
+        self._seen_at = self._start if self._publisher_visible() else None
+        self._subscribe()
+
+    def _publisher_visible(self) -> bool:
+        try:
+            return bool(self._node.count_publishers(self._topic_name))
+        except RuntimeError:
+            return False
+
+    def _subscribe(self) -> None:
+        """(Re-)create the subscription if the QoS the publishers call for has changed."""
+        qos = self._get_qos(self._node, self._topic_name)
+        qos_key = (qos.reliability, qos.durability)
+        if qos_key == self._qos_key:
+            return
+        if self._subscription is not None:
+            self._node.destroy_subscription(self._subscription)
+        self._subscription = self._node.create_subscription(
+            self._msg_class, self._topic_name, self.received.append, qos
+        )
+        self._qos_key = qos_key
+
+    def update(self) -> float:
+        """Advance the state. Returns how long the executor may spin before the next update."""
+        now = time.monotonic()
+        deadline = None
+        if self._ready_at is None:
+            # A publisher that appeared after the call started may need a different QoS.
+            if self._seen_at is None and not self.received and self._publisher_visible():
+                self._seen_at = now
+                self._subscribe()
+
+            count_matched = getattr(self._subscription, "get_publisher_count", None)
+            try:
+                self.publisher_count = (
+                    count_matched() if count_matched is not None
+                    else self._node.count_publishers(self._topic_name)
+                )
+            except RuntimeError:
+                # An unavailable count must not prevent delivery.
+                self.publisher_count = None
+
+            deadline = self._discovery_end
+            if count_matched is None and self._seen_at is not None:
+                deadline = min(deadline, self._seen_at + _SUBSCRIBE_SETTLE_SEC)
+            matched = count_matched is not None and self._seen_at is not None and bool(self.publisher_count)
+            if self.received or matched or self.publisher_count is None or now >= deadline:
+                self._ready_at = now
+
+        if self._ready_at is not None:
+            deadline = self._ready_at + self._duration if self._duration else None
+            limit_reached = self._message_limit and len(self.received) >= self._message_limit
+            if limit_reached or (deadline is not None and now >= deadline):
+                self.done = True
+                self._node.destroy_subscription(self._subscription)
+        return deadline - now if deadline is not None else 0.1
+
+    def discovery_info(self) -> dict:
+        matched = hasattr(self._subscription, "get_publisher_count")
+        found_at = self._ready_at if self._ready_at is not None else time.monotonic()
+        if not matched and self._seen_at is not None:
+            found_at = min(found_at, self._seen_at)
+        return {
+            "discovery_wait_s": round(found_at - self._start, 3),
+            "publisher_count": self.publisher_count,
+            "publisher_count_source": "matched" if matched else "graph",
+        }
+
+
+def receive_topics(executor, receivers: list[TopicReceiver]) -> None:
+    """Spin until every receiver has finished its own window."""
+    while rclpy.ok():
+        waits = []
+        for receiver in receivers:
+            if not receiver.done:
+                wait = receiver.update()
+                if not receiver.done:
+                    waits.append(wait)
+        if not waits:
+            break
+        executor.spin_once(timeout_sec=min(0.1, *waits))
+
+
 class ServiceNode(Node):
     def __init__(self):
         super().__init__("mcp_service_lister")
@@ -1044,54 +1151,25 @@ class _MCPStreamSession:
         except Exception as e:
             return {"error": f"Failed to import message type: {str(e)}"}
 
-        received: list[Any] = []
         with ExitStack() as cleanup:
             tmp_node = Node("mcp_subscribe_tmp")
             cleanup.callback(tmp_node.destroy_node)
-            qos = self.get_qos_profile_for_topic(tmp_node, topic_name)
-            subscription = tmp_node.create_subscription(msg_class, topic_name, received.append, qos)
             executor = SingleThreadedExecutor(context=tmp_node.context)
             cleanup.callback(executor.shutdown)
             executor.add_node(tmp_node)
             cleanup.callback(executor.remove_node, tmp_node)
 
-            # Graph warm-up on the server node doesn't wait for this new subscription.
-            # Humble can only count publishers visible in the temporary node's graph.
-            count_matched = getattr(subscription, "get_publisher_count", None)
-            timeout = _parse_env_float("MCP_ROS_DISCOVERY_TIMEOUT_SEC", 5.0)
             start = time.monotonic()
-            discovery_end = start + (max(0.0, timeout) if math.isfinite(timeout) else 5.0)
-            publisher_count = None
-            while rclpy.ok():
-                try:
-                    publisher_count = (
-                        count_matched() if count_matched is not None
-                        else tmp_node.count_publishers(topic_name)
-                    )
-                except RuntimeError:
-                    # An unavailable count must not prevent delivery.
-                    publisher_count = None
-                    break
-                remaining = discovery_end - time.monotonic()
-                if publisher_count or received or remaining <= 0:
-                    break
-                executor.spin_once(timeout_sec=min(0.1, remaining))
+            receiver = TopicReceiver(
+                self.get_qos_profile_for_topic, tmp_node, msg_class, topic_name, duration, message_limit
+            )
+            receive_topics(executor, [receiver])
 
-            # A callback during discovery counts towards the same message limit.
-            ready = time.monotonic()
-            deadline = ready + duration if duration else None
-            while rclpy.ok() and (not message_limit or len(received) < message_limit):
-                remaining = deadline - time.monotonic() if deadline is not None else 0.1
-                if remaining <= 0:
-                    break
-                executor.spin_once(timeout_sec=min(0.1, remaining))
-
+            received = receiver.received
             result = {
                 "count": len(received),
                 "duration": round(time.monotonic() - start, 2),
-                "discovery_wait_s": round(ready - start, 3),
-                "publisher_count": publisher_count,
-                "publisher_count_source": "matched" if count_matched is not None else "graph",
+                **receiver.discovery_info(),
             }
 
         if msg_type == "sensor_msgs/msg/Image":
