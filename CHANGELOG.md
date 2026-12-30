@@ -123,8 +123,19 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   `ros2_action_subscribe_feedback` no longer leave a temporary ROS node behind on every call.
 - Choosing QoS for one topic no longer changes the default QoS profile that later publishers and subscriptions start
   from.
-- A tool that spins the server's node no longer fails with `InvalidHandle` when a publisher is destroyed at that
-  moment; the spin is retried within the same timeout.
+- Service and action calls no longer share the server's node: each one brings its own and removes it afterwards. A
+  publisher removed while another call was waiting could fail that call with `InvalidHandle` and could leave every
+  later service and action call timing out. A hung service call no longer delays a cancel or any other call.
+- `ros2_action_request_result` failed on every real action (`type object ... has no attribute 'GetResult'`).
+- `ros2_send_action_goal` keeps the `goal_id` in every error that happens after the goal was sent, and says the goal
+  may be running. With `wait_for_result` it also tries to cancel the goal, and the answer says in `cancel_confirmed`
+  whether the action server accepted that.
+- `ros2_cancel_action_goal` that gets no answer in time says the cancel is not confirmed and may still take effect.
+- Cancelling a goal, reading its result, feedback and status now follow action remappings (`-r /name:=/other`), as
+  sending a goal does. Before, a cancel under the remapped name did not reach the robot.
+- The action tools refuse a timeout that is not a positive finite number before anything is sent. A negative one
+  waited forever.
+- Action calls no longer leave an action client behind on every call.
 - The viewer-only tools now reach the client with their `ui_only` mark in `_meta`.
 
 ## 2610 (2026-09-29)
