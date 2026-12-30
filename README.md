@@ -83,7 +83,7 @@ The server must use the same distribution as your robot: ROS 2 does not support 
 
 ROS 1 is not supported (the server uses `rclpy`). Python 3.10 or newer.
 
-Lyrical and Rolling images are published from the first release after 2610.
+Lyrical and Rolling images are published from release 2612 on.
 
 ### 🏷️ Docker image tags
 
@@ -92,7 +92,7 @@ Pick a tag by what you want to happen when we ship something new:
 | Tag | What it is | When it changes | Use it for |
 |---|---|---|---|
 | `:jazzy` (any distro) | The latest release for that distro | At each release, and weekly with security updates of the base image | **Most people.** Pin your robot's distro and get tested updates automatically |
-| `:jazzy-2610`, `:jazzy-2610.1` | That release, exactly | Never. We refuse to overwrite it | Reproducible setups: MCP catalogs, CI, fleets you roll out on your own schedule |
+| `:jazzy-2612`, `:jazzy-2612.1` | That release, exactly | Never. We refuse to overwrite it | Reproducible setups: MCP catalogs, CI, fleets you roll out on your own schedule |
 | `:jazzy-main` | Merged but not yet released | Every merge to `main` | Trying a fix before it is released |
 | `:latest` | The newest LTS (`:lyrical`) | With `:lyrical` | Quick tries when you don't care about the distro. A robot needs its own distro |
 | `:rolling` | The latest release on Rolling | At each release and weekly. Best-effort | Rolling users. There is no frozen Rolling tag, because Rolling itself changes in place |

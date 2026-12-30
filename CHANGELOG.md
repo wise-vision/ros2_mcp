@@ -2,7 +2,7 @@
 
 All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 
-## Unreleased
+## 2612 (2026-12-31)
 
 ### Added
 - **ROS 2 Lyrical Luth** (LTS, Ubuntu 26.04, Python 3.14) is supported: CI tests, Docker images.

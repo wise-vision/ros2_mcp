@@ -8,11 +8,11 @@
     "url": "https://github.com/wise-vision/ros2_mcp",
     "source": "github"
   },
-  "version": "2610",
+  "version": "2612",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "docker.io/wisevision/ros2_mcp:jazzy-2610",
+      "identifier": "docker.io/wisevision/ros2_mcp:jazzy-2612",
       "transport": {
         "type": "stdio"
       },

@@ -413,7 +413,7 @@ cli = [
 
 [[package]]
 name = "mcp-server-ros-2"
-version = "2610"
+version = "2612"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
