@@ -140,12 +140,25 @@ def test_a_late_best_effort_publisher_is_heard(ros, subscribe):
 
 
 @both
-def test_the_latched_message_of_a_late_publisher_is_delivered(ros, subscribe):
+def test_the_latched_message_of_a_node_that_starts_late_is_delivered(ros, subscribe):
+    """A map server that comes up during the wait. It publishes once, before anyone has discovered it, so only a
+    transient-local subscription still gets the message."""
     manager, peer = ros
     peer.list_topic("/late_map")
     _listed(manager, "/late_map")
-    peer.publish("/late_map", qos=LATCHED, delay=1.0, once=True)
-    assert subscribe(manager, "/late_map", duration=1.0)["count"] == 1
+    late = []
+
+    def start():
+        late.append(Peer())
+        late[0].publish("/late_map", qos=LATCHED, once=True)
+
+    timer = threading.Timer(1.0, start)
+    timer.start()
+    try:
+        assert subscribe(manager, "/late_map", duration=1.0)["count"] == 1
+    finally:
+        timer.join()
+        late[0].close()
 
 
 @both
