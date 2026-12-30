@@ -93,7 +93,10 @@ def ros(monkeypatch):
 
 @pytest.fixture
 def no_match_count(monkeypatch):
-    monkeypatch.delattr(Subscription, "get_publisher_count", raising=False)
+    for cls in Subscription.__mro__:  # Lyrical inherits it from a base class
+        if "get_publisher_count" in vars(cls):
+            monkeypatch.delattr(cls, "get_publisher_count")
+    assert not hasattr(Subscription, "get_publisher_count")
 
 
 def _listed(manager, topic, publishers=0):
