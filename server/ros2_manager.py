@@ -210,16 +210,9 @@ class ROS2Manager:
         jpeg_quality: int,
     ) -> dict:
         if msg_type == "sensor_msgs/msg/CompressedImage":
-            fmt = getattr(msg, "format", "") or ""
-            data = getattr(msg, "data", b"") or b""
-            if isinstance(data, (bytes, bytearray, memoryview)) and ("jpeg" in fmt.lower() or "jpg" in fmt.lower()):
-                return {
-                    "mimeType": "image/jpeg",
-                    "data": base64.b64encode(bytes(data)).decode("utf-8"),
-                }
-
+            # Always decoded, whatever the format label says: the label is the publisher's claim.
             try:
-                pil_img = open_compressed_image(data)
+                pil_img = open_compressed_image(msg.data)
                 if pil_img.mode not in ("RGB", "RGBA", "L"):
                     pil_img = pil_img.convert("RGB")
             except Exception as e:

@@ -17,6 +17,11 @@ RUN npm run build
 # inheriting a prebuilt base image, is what lets every distro (including Lyrical and Rolling) build
 # from the official ros:<distro>-ros-base image.
 FROM ros:${ROS_DISTRO}-ros-base AS msgs_build
+# Rolling only: generate the messages with the same up-to-date packages the final stage runs with
+# (see the upgrade there).
+RUN if [ "$ROS_DISTRO" = rolling ]; then \
+      apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 upgrade -y; \
+    fi
 # wisevision_msgs release 2602.
 ARG WISEVISION_MSGS_SHA=a6df52afd3a78a813b45923e4d7f1e04a36377ba
 RUN git init -q /src/wisevision_msgs && \
