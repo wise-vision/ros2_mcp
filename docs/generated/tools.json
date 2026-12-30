@@ -2,8 +2,8 @@
   "provenance": {
     "release": "2610",
     "package_version": "2610",
-    "git_describe": "2610-68-g0a588f4",
-    "source_sha": "0a588f41bd5ac715dd90df3e0673b3da53f979fa"
+    "git_describe": "2610-71-g6a436e3",
+    "source_sha": "6a436e310abbe76ee1a91f6ca0e9993421f68c00"
   },
   "tools": [
     {
@@ -553,7 +553,7 @@
     },
     {
       "name": "ros2_subscribe_multiple_topics",
-      "description": "Subscribe to multiple ROS 2 topics at once and return received messages.",
+      "description": "Subscribe to multiple ROS 2 topics at once and return received messages. Topics wait in parallel, each with its own receive window. A new subscription first waits up to MCP_ROS_SUBSCRIBE_DISCOVERY_SEC (default 5 seconds) for a publisher; the receive window starts after that. The reply reports discovery_wait_s (time until a publisher was matched; on Humble until one was visible, followed by up to 1 second to connect) and publisher_count.",
       "input_schema": {
         "properties": {
           "topics": {
@@ -641,7 +641,7 @@
     },
     {
       "name": "ros2_topic_subscribe",
-      "description": "Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.\n            Publisher discovery can add up to MCP_ROS_DISCOVERY_TIMEOUT_SEC (default 5 seconds).\n            The reply reports discovery_wait_s and publisher_count at the end of discovery\n            (matched, or graph-visible on Humble).\n            Before **every** use of this tool, the agent must call 'ros2_topic_list'\n            to ensure it has the latest available topics",
+      "description": "Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.\n            A new subscription first waits up to MCP_ROS_SUBSCRIBE_DISCOVERY_SEC (default 5 seconds) for a publisher; the receive window starts after that. The reply reports discovery_wait_s (time until a publisher was matched; on Humble until one was visible, followed by up to 1 second to connect) and publisher_count.\n            Before **every** use of this tool, the agent must call 'ros2_topic_list'\n            to ensure it has the latest available topics",
       "input_schema": {
         "properties": {
           "duration": {
