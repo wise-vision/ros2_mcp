@@ -14,6 +14,8 @@ All cases use real nodes. ``no_match_count`` removes ``Subscription.get_publishe
 not have: there the server only sees that a publisher EXISTS, not that the new subscription is connected to it.
 """
 
+import subprocess
+import sys
 import threading
 import time
 from unittest.mock import patch
@@ -156,21 +158,38 @@ def test_a_late_best_effort_publisher_is_heard(ros, reliable_default, subscribe)
     assert subscribe(manager, "/late_sensor", duration=0.5)["count"] >= 1
 
 
+LATCHED_NODE = """
+import sys
+import rclpy
+from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
+from std_msgs.msg import String
+
+rclpy.init()
+node = rclpy.create_node("late_map_server")
+qos = QoSProfile(
+    depth=5, reliability=QoSReliabilityPolicy.RELIABLE, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL
+)
+pub = node.create_publisher(String, sys.argv[1], qos)
+pub.publish(String(data="only one"))
+rclpy.spin(node)
+"""
+
+
 def _latched_node(topic, delay):
-    """A map server that comes up later. It publishes once, before anyone has discovered it, so only a
-    transient-local subscription still gets the message. Returns a function that waits for it and closes it."""
+    """A map server that comes up later, in a process of its own like a real one. It publishes once, before anyone
+    has discovered it, so only a transient-local subscription still gets the message. Returns a function that ends it."""
     late = []
 
     def start():
-        late.append(Peer())
-        late[0].publish(topic, qos=LATCHED, once=True)
+        late.append(subprocess.Popen([sys.executable, "-c", LATCHED_NODE, topic], stderr=subprocess.DEVNULL))
 
     timer = threading.Timer(delay, start)
     timer.start()
 
     def close():
         timer.join()
-        late[0].close()
+        late[0].kill()
+        late[0].wait()
 
     return close
 
