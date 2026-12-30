@@ -12,6 +12,8 @@
 import rclpy
 from rclpy.node import Node
 import importlib
+import math
+import numbers
 import os
 import threading
 from typing import Any
@@ -26,15 +28,18 @@ from rosidl_runtime_py import message_to_ordereddict
 from dateutil import parser
 import numpy as np
 import array
+import contextlib
 from PIL import Image as PILImage
 import base64
 import io
 import time
+import uuid
 from rclpy.task import Future
 from builtin_interfaces.msg import Time, Duration
 from std_msgs.msg import Header
 from sensor_msgs.msg import Image, CompressedImage
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSPresetProfiles
 from rclpy.qos import QoSReliabilityPolicy
@@ -61,6 +66,11 @@ except ImportError:  # rclpy 11.1 (Rolling) dropped the function for a Node meth
 
 QOS_DEPTH = 1_000
 SUBCRIPTION_DURATION_TIME = 5.0
+# How long call_service waits for the reply, and send_action_goal for the goal response.
+SERVICE_CALL_TIMEOUT_SEC = 30.0
+GOAL_RESPONSE_TIMEOUT_SEC = 10.0
+# Longest wait handed to rclpy: its nanosecond clock overflows at about 9.2e9 s.
+_MAX_SPIN_TIMEOUT_SEC = 1e9
 GOAL_STATUS = {
     -1: "NOT_ACCEPTED",
     0: "UNKNOWN",
@@ -117,6 +127,28 @@ def _is_container_environment() -> bool:
         return False
 
 
+def _is_positive_finite(value) -> bool:
+    """Whether ``value`` is a number (not a bool) greater than 0 and below infinity."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool) and 0 < value < math.inf
+
+
+def _fresh_default_qos() -> QoSProfile:
+    """A copy of SYSTEM_DEFAULT that the caller may change: the preset itself is
+    one object shared by the whole process."""
+    base = QoSPresetProfiles.SYSTEM_DEFAULT.value
+    return QoSProfile(
+        depth=base.depth,
+        reliability=base.reliability,
+        durability=base.durability,
+        history=base.history,
+        deadline=base.deadline,
+        lifespan=base.lifespan,
+        liveliness=base.liveliness,
+        liveliness_lease_duration=base.liveliness_lease_duration,
+        avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
+    )
+
+
 async def _wait_for_acknowledgment(pub) -> bool:
     """Whether every matched reliable subscription acknowledged what ``pub``
     published within ``PUBLISH_ACK_TIMEOUT_SEC``, checked without blocking the
@@ -137,6 +169,81 @@ async def _wait_for_acknowledgment(pub) -> bool:
         return False
 
 
+@contextlib.contextmanager
+def _private_node(server_node):
+    """A node with its own executor, for the one call that is running.
+
+    The server's node is never spun and gets no clients or subscriptions. When one of its publishers is
+    destroyed while it spins, rclpy can leave its callback group locked for good, so that every later call
+    times out; and a shared spin makes one slow call hold up all the others, a cancel included.
+
+    It ignores the ROS arguments, so it needs names the server's node has resolved (``_resolve``): remappings must
+    apply exactly once. Action clients apply them from Iron on, but not on Humble, and a goal must never go to
+    another robot than its cancel."""
+    node = Node(
+        f"mcp_call_{uuid.uuid4().hex[:12]}",
+        context=server_node.context,
+        namespace=server_node.get_namespace(),
+        start_parameter_services=False,
+        enable_rosout=False,
+        use_global_arguments=False,
+        parameter_overrides=[
+            # Nobody asks a node that lives for one call for its types either (Jazzy and later).
+            Parameter("start_type_description_service", value=False),
+            Parameter("use_sim_time", value=bool(server_node.get_parameter("use_sim_time").value)),
+        ],
+    )
+    executor = None
+    try:
+        executor = SingleThreadedExecutor(context=node.context)
+        executor.add_node(node)
+        yield node, executor
+    finally:
+        # A failed clean-up must not replace the answer of a call that the robot already got.
+        if executor is not None:
+            with contextlib.suppress(Exception):
+                executor.shutdown()
+        with contextlib.suppress(Exception):
+            node.destroy_node()  # its clients and subscriptions go with it
+
+
+@contextlib.contextmanager
+def _action_client(node, action_cls, action_name):
+    """An action client that is destroyed afterwards: ``destroy_node`` does not do that."""
+    client = ActionClient(node, action_cls, action_name)
+    try:
+        yield client
+    finally:
+        with contextlib.suppress(Exception):
+            client.destroy()
+
+
+def _resolve(server_node, name: str) -> str:
+    """The absolute name of a service or action, with the server's namespace and remappings applied."""
+    return server_node.resolve_service_name(name)
+
+
+def _action_entity(server_node, action_name: str, entity: str) -> str:
+    """The name of one of an action's services or topics. Remappings are for the action's name, not for this one."""
+    return _resolve(server_node, action_name.rstrip("/")) + "/_action/" + entity
+
+
+_type_support_lock = threading.Lock()
+
+
+def _load_type_support(interface) -> None:
+    """Load the C type support of a generated class in one go. Generated code does it on first use and marks the
+    outer class as loaded before its parts are, which a second thread then finds half loaded."""
+    metaclass = type(interface)
+    with _type_support_lock:
+        if getattr(metaclass, "_TYPE_SUPPORT", True) is None:
+            metaclass.__import_type_support__()
+
+
+def _clamp_timeout(timeout_sec):
+    return None if timeout_sec is None else min(timeout_sec, _MAX_SPIN_TIMEOUT_SEC)
+
+
 class ServiceNode(Node):
     def __init__(self):
         super().__init__("mcp_service_lister")
@@ -153,29 +260,6 @@ class ROS2Manager:
         # called from the server's event loop (the publish tools dispatch
         # through ToolHandler.run_tool_async); see server/timed_publish.py.
         self._timed_publish_registry = TimedPublishRegistry()
-        # Tool handlers run concurrently (sync ones in asyncio.to_thread
-        # workers). rclpy's global executor rejects overlapping spins
-        # ("Executor is already spinning"), so every spin of the shared node
-        # is serialized through this one lock. The publish/stop path never
-        # spins the node, so a stop never waits on it.
-        self._node_spin_lock = threading.Lock()
-
-    def _spin_shared_node_until_future_complete(self, future, timeout_sec=None, node=None):
-        """Spin the (shared) node on rclpy's global executor, serialized by
-        ``_node_spin_lock`` so concurrent handlers cannot re-enter the
-        executor. See ROS2Manager.__init__."""
-        with self._node_spin_lock:
-            node = self.node if node is None else node
-            if timeout_sec is None:
-                return rclpy.spin_until_future_complete(node, future)
-            return rclpy.spin_until_future_complete(node, future, timeout_sec=timeout_sec)
-
-    def _spin_shared_node_once(self, timeout_sec: float):
-        """Spin the shared node once on rclpy's global executor, serialized by
-        ``_node_spin_lock``. See ROS2Manager.__init__."""
-        with self._node_spin_lock:
-            return rclpy.spin_once(self.node, timeout_sec=timeout_sec)
-
     def _get_topic_type(self, topic_name: str) -> str | None:
         try:
             for name, types in self.node.get_topic_names_and_types():
@@ -664,15 +748,7 @@ class ROS2Manager:
                 remaining = max_wait_sec - elapsed
                 step = min(poll_sec, remaining)
 
-                # Give rclpy a chance to process graph updates, but avoid busy looping.
-                step_start = time.monotonic()
-                try:
-                    self._spin_shared_node_once(step)
-                except Exception:
-                    pass
-                spun = time.monotonic() - step_start
-                if spun < step:
-                    time.sleep(step - spun)
+                time.sleep(step)  # the graph is updated by the middleware, nothing has to spin
 
                 snapshot = self._graph_snapshot()
                 polls += 1
@@ -700,7 +776,7 @@ class ROS2Manager:
 
     def get_qos_profile_for_topic(self, node, topic_name: str):
 
-        qos_profile = QoSPresetProfiles.SYSTEM_DEFAULT.value
+        qos_profile = _fresh_default_qos()
         reliability_reliable_endpoints_count = 0
         durability_transient_local_endpoints_count = 0
 
@@ -745,18 +821,7 @@ class ROS2Manager:
 
     def get_qos_for_publisher_topic(self, node, topic_name: str) -> QoSProfile:
 
-        base = QoSPresetProfiles.SYSTEM_DEFAULT.value
-        qos = QoSProfile(
-            depth=base.depth,
-            reliability=base.reliability,
-            durability=base.durability,
-            history=base.history,
-            deadline=base.deadline,
-            lifespan=base.lifespan,
-            liveliness=base.liveliness,
-            liveliness_lease_duration=base.liveliness_lease_duration,
-            avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
-        )
+        qos = _fresh_default_qos()
 
         subs_info = node.get_subscriptions_info_by_topic(topic_name)
         if not subs_info:
@@ -891,7 +956,13 @@ class ROS2Manager:
         except Exception as e:
             return {"error": f"Failed to load {ros_type}: {str(e)}"}
 
-    def call_service(self, service_name: str, service_type: str, fields: dict) -> dict:
+    def call_service(
+        self, service_name: str, service_type: str, fields: dict, timeout_sec: float | None = None
+    ) -> dict:
+        if timeout_sec is None:
+            timeout_sec = SERVICE_CALL_TIMEOUT_SEC
+        if not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
         try:
             parts = service_type.split("/")
             if len(parts) == 2:
@@ -902,20 +973,30 @@ class ROS2Manager:
                 return {"error": f"Invalid service type format: {service_type}"}
             module = importlib.import_module(f"{pkg}.srv")
             srv_class = getattr(module, srv)
-            client = self.node.create_client(srv_class, service_name)
+            _load_type_support(srv_class)
 
-            if not client.wait_for_service(timeout_sec=3.0):
-                return {"error": f"Service '{service_name}' not available (timed out)."}
+            with _private_node(self.node) as (node, executor):
+                client = node.create_client(srv_class, _resolve(self.node, service_name))
 
-            request = srv_class.Request()
-            set_message_fields(request, fields)
+                if not client.wait_for_service(timeout_sec=3.0):
+                    return {"error": f"Service '{service_name}' not available (timed out)."}
 
-            future = client.call_async(request)
-            self._spin_shared_node_until_future_complete(future)
-            if future.result() is not None:
-                return {"result": str(future.result())}
-            else:
-                return {"error": "Service call failed."}
+                request = srv_class.Request()
+                set_message_fields(request, fields)
+
+                future = client.call_async(request)
+                executor.spin_until_future_complete(future, timeout_sec=_clamp_timeout(timeout_sec))
+                if not future.done():
+                    return {
+                        "error": (
+                            f"Service '{service_name}' call timed out: no reply within {timeout_sec:g} s. "
+                            "The server may still carry the request out."
+                        )
+                    }
+                if future.result() is not None:
+                    return {"result": str(future.result())}
+                else:
+                    return {"error": "Service call failed."}
         except Exception as e:
             return {"error": str(e)}
 
@@ -1153,10 +1234,6 @@ class _MCPStreamSession:
         if not service_type:
             raise ImportError("Service type not found for 'GetMessages'")
 
-        client = self.node.create_client(service_type, "/get_messages")
-        if not client.wait_for_service(timeout_sec=3.0):
-            return {"error": "Service '/get_messages' not available (timeout)."}
-
         request = service_type.Request()
         request.topic_name = params.get("topic_name")
         request.message_type = "any"
@@ -1176,11 +1253,13 @@ class _MCPStreamSession:
         if params.get("time_end"):
             request.time_end = parse_iso8601_to_fulldatetime(params["time_end"])
 
-        # client.call blocks on the response and (depending on the rclpy
-        # version) processes it through the global executor: serialize it
-        # with every other shared-node spin.
-        with self._node_spin_lock:
-            response = client.call(request, timeout_sec=5.0)
+        with _private_node(self.node) as (node, executor):
+            client = node.create_client(service_type, _resolve(self.node, "/get_messages"))
+            if not client.wait_for_service(timeout_sec=3.0):
+                return {"error": "Service '/get_messages' not available (timeout)."}
+            future = client.call_async(request)
+            executor.spin_until_future_complete(future, timeout_sec=5.0)
+            response = future.result() if future.done() else None
         if response is None:
             return {"error": "Service call timed out"}
 
@@ -1384,6 +1463,10 @@ class _MCPStreamSession:
         wait_for_result: bool = False,
         timeout_sec: float = 60.0,
     ) -> dict:
+        goal_id = None  # set once the goal request may be out: from then on every error names it
+        accepted = None
+        if wait_for_result and not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1399,115 +1482,154 @@ class _MCPStreamSession:
 
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
+            _load_type_support(action_cls)
 
-            client = ActionClient(self.node, action_cls, action_name)
-
-            if not client.wait_for_server(timeout_sec=3.0):
-                return {
-                    "error": f"Action server '{action_name}' not available (timed out)."
-                }
-
-            goal_msg = action_cls.Goal()
-            set_message_fields(goal_msg, goal_fields)
-
-            send_future = client.send_goal_async(goal_msg)
-            self._spin_shared_node_until_future_complete(send_future)
-
-            goal_handle = send_future.result()
-            if goal_handle is None:
-                return {"error": "Failed to send goal (no goal handle returned)."}
-
-            accepted = bool(goal_handle.accepted)
-
-            goal_id_hex = None
-            try:
-                uuid_bytes = getattr(
-                    getattr(goal_handle, "goal_id", None), "uuid", None
-                )
-                if uuid_bytes:
-                    goal_id_hex = "".join(f"{b:02x}" for b in uuid_bytes)
-            except Exception:
-                # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                pass
-
-            send_goal_stamp = None
-            try:
-                stamp = getattr(send_future.result(), "stamp", None)
-                if stamp is not None:
-                    send_goal_stamp = {
-                        "sec": int(getattr(stamp, "sec", 0)),
-                        "nanosec": int(getattr(stamp, "nanosec", 0)),
+            with _private_node(self.node) as (node, executor), _action_client(
+                node, action_cls, _resolve(self.node, action_name)
+            ) as client:
+                if not client.wait_for_server(timeout_sec=3.0):
+                    return {
+                        "error": f"Action server '{action_name}' not available (timed out)."
                     }
-            except Exception:
-                # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                pass
 
-            response = {
-                "accepted": accepted,
-                "goal_id": goal_id_hex,
-                "send_goal_stamp": send_goal_stamp,
-                "waited": False,
-                "result_timeout_sec": None,
-                "status_code": None,
-                "status": None,
-                "result": None,
-            }
+                goal_msg = action_cls.Goal()
+                set_message_fields(goal_msg, goal_fields)
 
-            if not wait_for_result:
-                if not accepted:
-                    response["status_code"] = -1
-                    response["status"] = GOAL_STATUS[-1]
-                else:
-                    response["status_code"] = 1
-                    response["status"] = GOAL_STATUS[1]
-                return response
+                # The goal id is chosen here so that it can be reported even if the
+                # server never answers. Imported here: see _wait_for_acknowledgment.
+                from unique_identifier_msgs.msg import UUID
 
-            if not accepted:
-                response["status_code"] = -1
-                response["status"] = GOAL_STATUS[-1]
-                return response
-
-            response["waited"] = True
-            response["result_timeout_sec"] = float(timeout_sec)
-
-            result_future = goal_handle.get_result_async()
-            self._spin_shared_node_until_future_complete(
-                result_future, timeout_sec=timeout_sec
-            )
-
-            if not result_future.done():
-                try:
-                    cancel_future = goal_handle.cancel_goal_async()
-                    self._spin_shared_node_until_future_complete(
-                        cancel_future, timeout_sec=3.0
+                goal_uuid = uuid.uuid4()
+                goal_id = goal_uuid.hex
+                send_future = client.send_goal_async(goal_msg, goal_uuid=UUID(uuid=list(goal_uuid.bytes)))
+                executor.spin_until_future_complete(send_future, timeout_sec=GOAL_RESPONSE_TIMEOUT_SEC)
+                if not send_future.done():
+                    # Not a rejection: the request is out and the robot may still act on it.
+                    return self._sent_goal_error(
+                        action_name,
+                        f"Goal request to action server '{action_name}' timed out: no answer within "
+                        f"{GOAL_RESPONSE_TIMEOUT_SEC:g} s.",
+                        goal_id,
+                        accepted,
+                        wait_for_result,
                     )
+
+                goal_handle = send_future.result()
+                if goal_handle is None:
+                    return self._sent_goal_error(
+                        action_name,
+                        "Failed to send goal (no goal handle returned).",
+                        goal_id,
+                        accepted,
+                        wait_for_result,
+                    )
+
+                accepted = bool(goal_handle.accepted)
+
+                send_goal_stamp = None
+                try:
+                    stamp = getattr(send_future.result(), "stamp", None)
+                    if stamp is not None:
+                        send_goal_stamp = {
+                            "sec": int(getattr(stamp, "sec", 0)),
+                            "nanosec": int(getattr(stamp, "nanosec", 0)),
+                        }
                 except Exception:
                     # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
                     pass
-                response["status_code"] = 0
-                response["status"] = "TIMEOUT"
+
+                response = {
+                    "accepted": accepted,
+                    "goal_id": goal_uuid.hex,
+                    "send_goal_stamp": send_goal_stamp,
+                    "waited": False,
+                    "result_timeout_sec": None,
+                    "status_code": None,
+                    "status": None,
+                    "result": None,
+                }
+
+                if not wait_for_result:
+                    if not accepted:
+                        response["status_code"] = -1
+                        response["status"] = GOAL_STATUS[-1]
+                    else:
+                        response["status_code"] = 1
+                        response["status"] = GOAL_STATUS[1]
+                    return response
+
+                if not accepted:
+                    response["status_code"] = -1
+                    response["status"] = GOAL_STATUS[-1]
+                    return response
+
+                response["waited"] = True
+                response["result_timeout_sec"] = float(timeout_sec)
+
+                result_future = goal_handle.get_result_async()
+                executor.spin_until_future_complete(result_future, timeout_sec=_clamp_timeout(timeout_sec))
+
+                if not result_future.done():
+                    response["status_code"] = 0
+                    response["status"] = "TIMEOUT"
+                    response["cancel_confirmed"] = self._cancel_sent_goal(action_name, goal_id)
+                    if not response["cancel_confirmed"]:
+                        response["warning"] = (
+                            "The cancel was not confirmed: the goal may still be running. "
+                            f"Cancel it with goal_id {goal_id}."
+                        )
+                    return response
+
+                result_msg = result_future.result()
+                if result_msg is None:
+                    return self._sent_goal_error(
+                        action_name, "The action server sent no result.", goal_id, accepted, wait_for_result
+                    )
+                status_code = int(getattr(result_msg, "status", 0))
+                status_text = GOAL_STATUS.get(status_code, str(status_code))
+
+                result_payload = getattr(result_msg, "result", None)
+                if result_payload is not None:
+                    try:
+                        result_dict = message_to_ordereddict(result_payload)
+                    except Exception:
+                        result_dict = {"repr": repr(result_payload)}
+                else:
+                    result_dict = None
+
+                response["status_code"] = status_code
+                response["status"] = status_text
+                response["result"] = result_dict
                 return response
 
-            result_msg = result_future.result()
-            status_code = int(getattr(result_msg, "status", 0))
-            status_text = GOAL_STATUS.get(status_code, str(status_code))
-
-            result_payload = getattr(result_msg, "result", None)
-            if result_payload is not None:
-                try:
-                    result_dict = message_to_ordereddict(result_payload)
-                except Exception:
-                    result_dict = {"repr": repr(result_payload)}
-            else:
-                result_dict = None
-
-            response["status_code"] = status_code
-            response["status"] = status_text
-            response["result"] = result_dict
-            return response
-
         except Exception as e:
-            return {"error": str(e)}
+            if goal_id is None:
+                return {"error": str(e)}
+            return self._sent_goal_error(action_name, str(e), goal_id, accepted, wait_for_result)
+
+    def _cancel_sent_goal(self, action_name: str, goal_id: str) -> bool:
+        """Ask the action server to cancel the goal. True only if it says that it is cancelling this goal."""
+        out = self.cancel_action_goal(self.node, action_name, goal_id)
+        canceling = [goal.get("goal_id") for goal in out.get("goals_canceling", [])]
+        return out.get("return_code") == 0 and goal_id in canceling
+
+    def _sent_goal_error(
+        self, action_name: str, reason: str, goal_id: str, accepted: bool | None, cancel: bool
+    ) -> dict:
+        """The error for a goal that is already on its way; with ``cancel``, after trying to cancel it."""
+        out = {"goal_id": goal_id}
+        if accepted:
+            out["accepted"] = True
+        text = f"{reason.rstrip('.')}. The goal request was sent, so the goal may be running."
+        if cancel:
+            out["cancel_confirmed"] = self._cancel_sent_goal(action_name, goal_id)
+            if out["cancel_confirmed"]:
+                text += f" The action server accepted a cancel for goal_id {goal_id}."
+            else:
+                text += f" A cancel was not confirmed: cancel it with goal_id {goal_id}."
+        else:
+            text += f" Cancel it with goal_id {goal_id}."
+        return {"error": text, **out}
 
     def _hex_to_uuid_bytes(self, hex_str: str) -> list[int]:
         hex_clean = hex_str.replace("-", "").strip().lower()
@@ -1526,33 +1648,43 @@ class _MCPStreamSession:
         stamp_nanosec: int = 0,
         wait_timeout_sec: float = 3.0,
     ) -> dict:
+        """``node`` only says in which context and namespace to call; it is not used for the call itself."""
+        if not _is_positive_finite(wait_timeout_sec):
+            return {"error": f"wait_timeout_sec must be a positive finite number, got {wait_timeout_sec!r}."}
         try:
             srv_mod = importlib.import_module("action_msgs.srv")
             CancelGoal = getattr(srv_mod, "CancelGoal")
+            _load_type_support(CancelGoal)
 
-            service_name = action_name.rstrip("/") + "/_action/cancel_goal"
-            client = node.create_client(CancelGoal, service_name)
-            if not client.wait_for_service(timeout_sec=wait_timeout_sec):
-                return {"error": f"Service '{service_name}' not available (timed out)."}
+            with _private_node(node) as (call_node, executor):
+                service_name = _action_entity(node, action_name, "cancel_goal")
+                client = call_node.create_client(CancelGoal, service_name)
+                if not client.wait_for_service(timeout_sec=wait_timeout_sec):
+                    return {"error": f"Service '{service_name}' not available (timed out)."}
 
-            req = CancelGoal.Request()
-            if cancel_all:
-                req.goal_info.goal_id.uuid = [0] * 16
-            else:
-                if not goal_id_hex:
-                    return {"error": "goal_id is required unless cancel_all=True"}
-                req.goal_info.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
+                req = CancelGoal.Request()
+                if cancel_all:
+                    req.goal_info.goal_id.uuid = [0] * 16
+                else:
+                    if not goal_id_hex:
+                        return {"error": "goal_id is required unless cancel_all=True"}
+                    req.goal_info.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
 
-            req.goal_info.stamp.sec = int(stamp_sec)
-            req.goal_info.stamp.nanosec = int(stamp_nanosec)
+                req.goal_info.stamp.sec = int(stamp_sec)
+                req.goal_info.stamp.nanosec = int(stamp_nanosec)
 
-            future = client.call_async(req)
-            self._spin_shared_node_until_future_complete(
-                future, timeout_sec=wait_timeout_sec, node=node
-            )
-            resp = future.result()
+                future = client.call_async(req)
+                executor.spin_until_future_complete(future, timeout_sec=_clamp_timeout(wait_timeout_sec))
+                if not future.done():
+                    return {
+                        "error": (
+                            f"CancelGoal on '{service_name}' timed out after {wait_timeout_sec:g} s: the "
+                            "cancel is not confirmed. The goal may still be cancelled later, or keep running."
+                        )
+                    }
+                resp = future.result()
             if resp is None:
-                return {"error": "CancelGoal call failed or timed out."}
+                return {"error": "CancelGoal call failed: the cancel is not confirmed."}
 
             out = {
                 "service": service_name,
@@ -1609,6 +1741,10 @@ class _MCPStreamSession:
         timeout_sec: float | None = 60.0,
         wait_for_service_sec: float = 3.0,
     ) -> dict:
+        if timeout_sec is not None and not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
+        if not _is_positive_finite(wait_for_service_sec):
+            return {"error": f"wait_for_service_sec must be a positive finite number, got {wait_for_service_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1628,20 +1764,22 @@ class _MCPStreamSession:
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
 
-            service_name = action_name.rstrip("/") + "/_action/get_result"
-            GetResult = action_cls.GetResult
-            client = self.node.create_client(GetResult, service_name)
-            if not client.wait_for_service(timeout_sec=wait_for_service_sec):
-                return {"error": f"Service '{service_name}' not available (timed out)."}
+            _load_type_support(action_cls)
+            GetResult = action_cls.Impl.GetResultService
+            with _private_node(self.node) as (node, executor):
+                service_name = _action_entity(self.node, action_name, "get_result")
+                client = node.create_client(GetResult, service_name)
+                if not client.wait_for_service(timeout_sec=wait_for_service_sec):
+                    return {"error": f"Service '{service_name}' not available (timed out)."}
 
-            req = GetResult.Request()
-            try:
-                req.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
-            except Exception as e:
-                return {"error": f"Invalid goal_id_hex: {e}"}
+                req = GetResult.Request()
+                try:
+                    req.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
+                except Exception as e:
+                    return {"error": f"Invalid goal_id_hex: {e}"}
 
-            future = client.call_async(req)
-            self._spin_shared_node_until_future_complete(future, timeout_sec=timeout_sec)
+                future = client.call_async(req)
+                executor.spin_until_future_complete(future, timeout_sec=_clamp_timeout(timeout_sec))
 
             if not future.done():
                 return {
@@ -1690,7 +1828,8 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        sub = None
+        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
+            return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             parts = (action_type or "").split("/")
             if len(parts) == 3:
@@ -1704,12 +1843,12 @@ class _MCPStreamSession:
 
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
+            _load_type_support(action_cls)
             FeedbackMessage = action_cls.Impl.FeedbackMessage
 
             action_name = (action_name or "").strip()
             if not action_name:
                 return {"error": "action_name is required"}
-            topic = action_name.rstrip("/") + "/_action/feedback"
 
             if goal_id_hex:
                 goal_id_hex = goal_id_hex.replace("-", "").strip().lower()
@@ -1717,15 +1856,12 @@ class _MCPStreamSession:
                     return {"error": "goal_id_hex must be 32 hex chars (no dashes)"}
 
             out = {
-                "topic": topic,
+                "topic": None,
                 "action_type": action_type,
                 "goal_id_filter": goal_id_hex,
                 "duration_sec": float(duration_sec),
                 "messages": [],
             }
-
-            tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
 
             def _cb(msg):
                 try:
@@ -1743,7 +1879,7 @@ class _MCPStreamSession:
                     except Exception:
                         fb_dict = {"repr": repr(fb)}
 
-                    now = self.node.get_clock().now().to_msg()
+                    now = node.get_clock().now().to_msg()
                     out["messages"].append(
                         {
                             "goal_id": gid_hex,
@@ -1754,33 +1890,19 @@ class _MCPStreamSession:
                 except Exception as e:
                     out.setdefault("warn", []).append(str(e))
 
-            if not hasattr(self, "_tmp_subs"):
-                self._tmp_subs = []
-            sub = self.node.create_subscription(FeedbackMessage, topic, _cb, qos)
-            self._tmp_subs.append(sub)
+            with _private_node(self.node) as (node, executor):
+                topic = out["topic"] = _action_entity(self.node, action_name, "feedback")
+                qos = self.get_qos_profile_for_topic(node, topic)
+                node.create_subscription(FeedbackMessage, topic, _cb, qos)
 
-            end_time = self.node.get_clock().now().nanoseconds + int(duration_sec * 1e9)
-            while self.node.get_clock().now().nanoseconds < end_time:
-                if len(out["messages"]) >= max_messages:
-                    break
-                self._spin_shared_node_once(0.1)
+                end_time = time.monotonic() + duration_sec
+                while time.monotonic() < end_time and len(out["messages"]) < max_messages:
+                    executor.spin_once(timeout_sec=0.1)
 
             return out
 
         except Exception as e:
             return {"error": str(e)}
-
-        finally:
-            try:
-                if sub is not None:
-                    self.node.destroy_subscription(sub)
-            finally:
-                try:
-                    if sub is not None and hasattr(self, "_tmp_subs"):
-                        self._tmp_subs = [s for s in self._tmp_subs if s is not sub]
-                except Exception:
-                    # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                    pass
 
     def action_subscribe_status(
         self,
@@ -1788,22 +1910,20 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
+        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
+            return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             from action_msgs.msg import GoalStatusArray
 
             action_name = (action_name or "").strip()
             if not action_name:
                 return {"error": "action_name is required"}
-            topic = action_name.rstrip("/") + "/_action/status"
 
             out = {
-                "topic": topic,
+                "topic": None,
                 "duration_sec": float(duration_sec),
                 "frames": [],
             }
-
-            tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
 
             def _cb(msg: "GoalStatusArray"):
                 try:
@@ -1846,32 +1966,19 @@ class _MCPStreamSession:
                 except Exception as e:
                     out.setdefault("warn", []).append(str(e))
 
-            if not hasattr(self, "_tmp_subs"):
-                self._tmp_subs = []
-            sub = self.node.create_subscription(GoalStatusArray, topic, _cb, qos)
-            self._tmp_subs.append(sub)
+            with _private_node(self.node) as (node, executor):
+                topic = out["topic"] = _action_entity(self.node, action_name, "status")
+                qos = self.get_qos_profile_for_topic(node, topic)
+                node.create_subscription(GoalStatusArray, topic, _cb, qos)
 
-            end_time = self.node.get_clock().now().nanoseconds + int(duration_sec * 1e9)
-            while self.node.get_clock().now().nanoseconds < end_time:
-                if len(out["frames"]) >= max_messages:
-                    break
-                self._spin_shared_node_once(0.1)
+                end_time = time.monotonic() + duration_sec
+                while time.monotonic() < end_time and len(out["frames"]) < max_messages:
+                    executor.spin_once(timeout_sec=0.1)
 
             return out
 
         except Exception as e:
             return {"error": str(e)}
-
-        finally:
-            try:
-                if sub is not None:
-                    self.node.destroy_subscription(sub)
-            finally:
-                try:
-                    if sub is not None and hasattr(self, "_tmp_subs"):
-                        self._tmp_subs = [s for s in self._tmp_subs if s is not sub]
-                except Exception:
-                    pass
 
 
 # Backward-compatibility: during incremental edits, some ROS2Manager methods may
@@ -1885,6 +1992,9 @@ for _name in (
     "cancel_timed_publish",
     "shutdown",
     "send_action_goal",
+    "_hex_to_uuid_bytes",
+    "_cancel_sent_goal",
+    "_sent_goal_error",
     "cancel_action_goal",
     "action_request_result",
     "action_subscribe_feedback",

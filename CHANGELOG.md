@@ -105,6 +105,33 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 - `ros2_get_messages_stored_in_influx_data_base` is listed only where the `lora_msgs` package (WiseVision Data Black
   Box) is installed; before, it answered `No module named 'lora_msgs'`. Calling it without the package now says what
   is missing. The Docker images contain the package and keep the tool (#70).
+- `ros2_cancel_action_goal` with a goal id failed on every call (`'ROS2Manager' object has no attribute
+  '_hex_to_uuid_bytes'`).
+- `ros2_send_action_goal` answered `"goal_id": null` for accepted goals, so they could not be cancelled.
+- `ros2_service_call` no longer waits forever for a reply. It gives up after 30 seconds, or after the new optional
+  `timeout_sec`, with an error that says the server may still carry the request out.
+- `ros2_send_action_goal` no longer waits forever for an action server that does not answer the goal request. After
+  10 seconds it returns an error with the `goal_id`: the goal may still be accepted, and can be cancelled with that id.
+- `ros2_service_call` with an unknown service or service type returns a proper MCP error message.
+- `ros2_action_subscribe_status` reports its own error instead of failing on an unbound variable, and it and
+  `ros2_action_subscribe_feedback` no longer leave a temporary ROS node behind on every call.
+- Choosing QoS for one topic no longer changes the default QoS profile that later publishers and subscriptions start
+  from.
+- Service and action calls no longer share the server's node: each one brings its own and removes it afterwards. A
+  publisher removed while another call was waiting could fail that call with `InvalidHandle` and could leave every
+  later service and action call timing out. A hung service call no longer delays a cancel or any other call.
+- `ros2_action_request_result` failed on every real action (`type object ... has no attribute 'GetResult'`).
+- `ros2_send_action_goal` keeps the `goal_id` in every error that happens after the goal was sent, and says the goal
+  may be running. With `wait_for_result` it also tries to cancel the goal, and the answer says in `cancel_confirmed`
+  whether the action server accepted that.
+- `ros2_cancel_action_goal` that gets no answer in time says the cancel is not confirmed and may still take effect.
+- Cancelling a goal, reading its result, feedback and status now follow action remappings (`-r /name:=/other`), as
+  sending a goal does. Before, a cancel under the remapped name did not reach the robot. On Humble, where
+  action clients ignore remappings, all action tools now apply them.
+- The action tools refuse a timeout that is not a positive finite number before anything is sent. A negative one
+  waited forever.
+- Action calls no longer leave an action client behind on every call.
+- The viewer-only tools now reach the client with their `ui_only` mark in `_meta`.
 
 ## 2610 (2026-09-29)
 

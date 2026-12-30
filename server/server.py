@@ -175,9 +175,8 @@ async def list_tools() -> list[Tool]:
     for th in tool_handlers.values():
         tool = th.get_tool_description()
         if getattr(th, "ui_only", False):
-            meta = getattr(tool, "_meta", None) or {}
-            meta = {**meta, "ui_only": True}
-            tool._meta = meta
+            # The declared field (wire name "_meta"): pydantic drops an assignment to tool._meta.
+            tool.meta = {**(tool.meta or {}), "ui_only": True}
         tools.append(tool)
     return tools
 

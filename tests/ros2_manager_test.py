@@ -10,6 +10,7 @@
 #
 
 import asyncio
+import contextlib
 
 from unittest.mock import MagicMock, patch
 from server.ros2_manager import ROS2Manager
@@ -20,6 +21,16 @@ import rclpy
 # Targets are bound with patch.object (not patch("dotted.path")): on Python 3.12
 # (ROS 2 Jazzy) mock resolves dotted targets via importlib.import_module, so a test
 # that also patches import_module would resolve later targets against the mock.
+
+@contextlib.contextmanager
+def _own_node(node):
+    """``node`` stands in for the node a call makes for itself; yields that call's executor."""
+    executor = MagicMock()
+    node.resolve_service_name = lambda name: name  # no remappings
+    with patch.object(_rm, "Node", return_value=node), patch.object(
+        _rm, "SingleThreadedExecutor", return_value=executor
+    ):
+        yield executor
 
 @patch.object(_rm, "ServiceNode")
 def test_list_topics(mock_node_cls):
@@ -102,8 +113,7 @@ def test_list_services_empty(mock_node_cls):
 from example_interfaces.srv import AddTwoInts
 
 @patch.object(_rm, "ServiceNode") 
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_success_real_type(mock_spin, mock_node_cls):
+def test_call_service_success_real_type(mock_node_cls):
     try:
         if not rclpy.ok():
             rclpy.init()
@@ -123,11 +133,12 @@ def test_call_service_success_real_type(mock_spin, mock_node_cls):
         mock_client.call_async.return_value = mock_future
         mock_node.create_client.return_value = mock_client
 
-        result = manager.call_service(
-            service_name="/add_two_ints",
-            service_type="example_interfaces/srv/AddTwoInts",
-            fields={"a": 5, "b": 3}
-        )
+        with _own_node(mock_node):
+            result = manager.call_service(
+                service_name="/add_two_ints",
+                service_type="example_interfaces/srv/AddTwoInts",
+                fields={"a": 5, "b": 3}
+            )
 
         assert "result" in result
         mock_client.wait_for_service.assert_called_once()
@@ -246,18 +257,22 @@ def test_call_get_messages_service_any_success(
 
         mock_client = MagicMock()
         mock_client.wait_for_service.return_value = True
-        mock_client.call.return_value = fake_response
+        mock_future = MagicMock()
+        mock_future.result.return_value = fake_response
+        mock_client.call_async.return_value = mock_future
 
         manager = ROS2Manager()
-        manager.node.create_client = MagicMock(return_value=mock_client)
+        call_node = MagicMock()
+        call_node.create_client.return_value = mock_client
 
-        result = manager.call_get_messages_service_any(
-            {
-                "topic_name": "sensor_data",
-                "message_type": "my_msgs/msg/SensorData",
-                "number_of_msgs": 1,
-            }
-        )
+        with _own_node(call_node):
+            result = manager.call_get_messages_service_any(
+                {
+                    "topic_name": "sensor_data",
+                    "message_type": "my_msgs/msg/SensorData",
+                    "number_of_msgs": 1,
+                }
+            )
 
         assert "messages" in result
         assert "timestamps" in result
@@ -321,8 +336,7 @@ def test_publish_to_topic_invalid_data(mock_node_cls):
 
 
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_spin, mock_node_cls):
+def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_node_cls):
     from mavros_msgs.srv import WaypointPush
     from mavros_msgs.msg import Waypoint
 
@@ -367,11 +381,12 @@ def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_spin, mock_node_cl
             ]
         }
 
-        result = manager.call_service(
-            service_name="/mavros/mission/push",
-            service_type="mavros_msgs/srv/WaypointPush",
-            fields=fields
-        )
+        with _own_node(mock_node):
+            result = manager.call_service(
+                service_name="/mavros/mission/push",
+                service_type="mavros_msgs/srv/WaypointPush",
+                fields=fields
+            )
 
         assert "result" in result
         mock_client.wait_for_service.assert_called_once()
@@ -400,15 +415,16 @@ def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_spin, mock_node_cl
 import types
 from example_interfaces.action import Fibonacci
 
+_rm._load_type_support(Fibonacci)  # it imports its C module, and the tests below mock import_module
+
 ACTION_TYPE = "example_interfaces/action/Fibonacci"
 ACTION_NAME = "/fibonacci"
 
 
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
 @patch.object(_rm, "ActionClient")
 @patch.object(_rm.importlib, "import_module", return_value=types.SimpleNamespace(Fibonacci=Fibonacci))
-def test_send_action_goal_no_wait_not_accepted(mock_import, mock_action_client, mock_spin, mock_node_cls):
+def test_send_action_goal_no_wait_not_accepted(mock_import, mock_action_client, mock_node_cls):
     try:
         if not rclpy.ok():
             rclpy.init()
@@ -430,12 +446,13 @@ def test_send_action_goal_no_wait_not_accepted(mock_import, mock_action_client, 
         send_future.result.return_value = goal_handle
         mock_client.send_goal_async.return_value = send_future
 
-        resp = mgr.send_action_goal(
-            action_name=ACTION_NAME,
-            action_type=ACTION_TYPE,
-            goal_fields={"order": 5},
-            wait_for_result=False,
-        )
+        with _own_node(mock_node):
+            resp = mgr.send_action_goal(
+                action_name=ACTION_NAME,
+                action_type=ACTION_TYPE,
+                goal_fields={"order": 5},
+                wait_for_result=False,
+            )
 
         assert resp["accepted"] is False
         assert resp["status"] == "NOT_ACCEPTED"
@@ -446,10 +463,9 @@ def test_send_action_goal_no_wait_not_accepted(mock_import, mock_action_client, 
             rclpy.shutdown()
 
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
 @patch.object(_rm, "ActionClient")
 @patch.object(_rm.importlib, "import_module", return_value=types.SimpleNamespace(Fibonacci=Fibonacci))
-def test_send_action_goal_no_wait_accepted(mock_import, mock_action_client, mock_spin, mock_node_cls):
+def test_send_action_goal_no_wait_accepted(mock_import, mock_action_client, mock_node_cls):
     try:
         if not rclpy.ok():
             rclpy.init()
@@ -470,12 +486,13 @@ def test_send_action_goal_no_wait_accepted(mock_import, mock_action_client, mock
         send_future.result.return_value = goal_handle
         mock_client.send_goal_async.return_value = send_future
 
-        resp = mgr.send_action_goal(
-            action_name=ACTION_NAME,
-            action_type=ACTION_TYPE,
-            goal_fields={"order": 5},
-            wait_for_result=False,
-        )
+        with _own_node(mock_node):
+            resp = mgr.send_action_goal(
+                action_name=ACTION_NAME,
+                action_type=ACTION_TYPE,
+                goal_fields={"order": 5},
+                wait_for_result=False,
+            )
 
         assert resp["accepted"] is True
         assert resp["status"] == "ACCEPTED"
@@ -489,12 +506,9 @@ def test_send_action_goal_no_wait_accepted(mock_import, mock_action_client, mock
 from example_interfaces.action._fibonacci import Fibonacci_GetResult
 from example_interfaces import action as fib_action
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
 @patch.object(_rm, "ActionClient")
 @patch.object(_rm.importlib, "import_module", return_value=fib_action)
-def test_send_action_goal_wait_for_result_succeeded(
-    mock_import, mock_action_client, mock_spin, mock_node_cls
-):
+def test_send_action_goal_wait_for_result_succeeded(mock_import, mock_action_client, mock_node_cls):
     try:
         if not rclpy.ok():
             rclpy.init()
@@ -525,13 +539,14 @@ def test_send_action_goal_wait_for_result_succeeded(
         send_future.result.return_value = goal_handle
         mock_client.send_goal_async.return_value = send_future
 
-        resp = mgr.send_action_goal(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_fields={"order": 5},
-            wait_for_result=True,
-            timeout_sec=5.0,
-        )
+        with _own_node(mock_node):
+            resp = mgr.send_action_goal(
+                action_name="/fibonacci",
+                action_type="example_interfaces/action/Fibonacci",
+                goal_fields={"order": 5},
+                wait_for_result=True,
+                timeout_sec=5.0,
+            )
         assert resp["accepted"] is True
         assert resp["status"] == "SUCCEEDED"
         assert resp["result"] is not None
@@ -576,13 +591,10 @@ def test_list_actions_returns_actions_with_request_fields(mock_get_fields, mock_
             rclpy.shutdown()
 
 
-@patch.object(rclpy, "spin_until_future_complete")
 @patch.object(_rm, "message_to_ordereddict")
 @patch.object(importlib, "import_module")
 @patch.object(_rm, "GOAL_CANCEL_RET", new={0: "OK"})
-def test_cancel_action_goal_cancel_all_success(
-    mock_import_module, mock_msg_to_dict, mock_spin
-):
+def test_cancel_action_goal_cancel_all_success(mock_import_module, mock_msg_to_dict):
     try:
         rclpy.init()
 
@@ -634,14 +646,15 @@ def test_cancel_action_goal_cancel_all_success(
         node = MagicMock()
         node.create_client.return_value = mock_client
 
-        result = manager.cancel_action_goal(
-            node=node,
-            action_name="/my_action",
-            cancel_all=True,
-            stamp_sec=111,
-            stamp_nanosec=222,
-            wait_timeout_sec=1.5,
-        )
+        with _own_node(node) as executor:
+            result = manager.cancel_action_goal(
+                node=node,
+                action_name="/my_action",
+                cancel_all=True,
+                stamp_sec=111,
+                stamp_nanosec=222,
+                wait_timeout_sec=1.5,
+            )
 
         assert "error" not in result
         assert result["service"] == "/my_action/_action/cancel_goal"
@@ -663,15 +676,14 @@ def test_cancel_action_goal_cancel_all_success(
 
         mock_client.wait_for_service.assert_called_once()
         mock_client.call_async.assert_called_once()
-        mock_spin.assert_called_once()
+        executor.spin_until_future_complete.assert_called_once()
 
     finally:
         rclpy.shutdown()
 
-@patch.object(rclpy, "spin_until_future_complete")
 @patch.object(_rm, "message_to_ordereddict")
 @patch.object(importlib, "import_module")
-def test_action_request_result_success(mock_import_module, mock_msg_to_dict, mock_spin):
+def test_action_request_result_success(mock_import_module, mock_msg_to_dict):
     try:
         rclpy.init()
 
@@ -687,12 +699,15 @@ def test_action_request_result_success(mock_import_module, mock_msg_to_dict, moc
                 self.status = 4
                 self.result = MagicMock()
 
-        # >>> kluczowa zmiana: ActionCls ma atrybut GetResult z .Request
+        # >>> kluczowa zmiana: ActionCls ma Impl.GetResultService z .Request
         class _GetResultType:
             Request = MagicMock(return_value=_GetResultReq())
 
+        class _Impl:
+            GetResultService = _GetResultType
+
         class _ActionCls:
-            GetResult = _GetResultType
+            Impl = _Impl
 
         fake_pkg_mod = MagicMock()
         setattr(fake_pkg_mod, "Fibonacci", _ActionCls)
@@ -709,18 +724,20 @@ def test_action_request_result_success(mock_import_module, mock_msg_to_dict, moc
         mock_client.call_async.return_value = fake_future
 
         mgr = ROS2Manager()
-        mgr.node.create_client = MagicMock(return_value=mock_client)
+        call_node = MagicMock()
+        call_node.create_client.return_value = mock_client
         # lepiej zwracać bytes (tak jak realne pole UUID oczekuje)
         mgr._hex_to_uuid_bytes = lambda h: bytes.fromhex(h)
 
         goal_id_hex = "0123456789abcdef0123456789abcdef"
 
-        out = mgr.action_request_result(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_id_hex=goal_id_hex,
-            timeout_sec=2.5,
-        )
+        with _own_node(call_node) as executor:
+            out = mgr.action_request_result(
+                action_name="/fibonacci",
+                action_type="example_interfaces/action/Fibonacci",
+                goal_id_hex=goal_id_hex,
+                timeout_sec=2.5,
+            )
 
         assert "error" not in out
         assert out["service"] == "/fibonacci/_action/get_result"
@@ -737,15 +754,14 @@ def test_action_request_result_success(mock_import_module, mock_msg_to_dict, moc
 
         mock_client.wait_for_service.assert_called_once()
         mock_client.call_async.assert_called_once()
-        mock_spin.assert_called_once()
+        executor.spin_until_future_complete.assert_called_once()
 
     finally:
         rclpy.shutdown()
 
 
-@patch.object(rclpy, "spin_until_future_complete")
 @patch.object(importlib, "import_module")
-def test_action_request_result_timeout(mock_import_module, mock_spin):
+def test_action_request_result_timeout(mock_import_module):
     try:
         rclpy.init()
 
@@ -756,12 +772,15 @@ def test_action_request_result_timeout(mock_import_module, mock_spin):
                         self.uuid = None
                 self.goal_id = GID()
 
-        # >>> tak samo jak wyżej: udajemy <Action>.GetResult
+        # >>> tak samo jak wyżej: udajemy <Action>.Impl.GetResultService
         class _GetResultType:
             Request = MagicMock(return_value=_GetResultReq())
 
+        class _Impl:
+            GetResultService = _GetResultType
+
         class _ActionCls:
-            GetResult = _GetResultType
+            Impl = _Impl
 
         fake_pkg_mod = MagicMock()
         setattr(fake_pkg_mod, "Fibonacci", _ActionCls)
@@ -776,17 +795,19 @@ def test_action_request_result_timeout(mock_import_module, mock_spin):
         mock_client.call_async.return_value = fake_future
 
         mgr = ROS2Manager()
-        mgr.node.create_client = MagicMock(return_value=mock_client)
+        call_node = MagicMock()
+        call_node.create_client.return_value = mock_client
         mgr._hex_to_uuid_bytes = lambda h: bytes.fromhex(h)
 
         goal_id_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
 
-        out = mgr.action_request_result(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_id_hex=goal_id_hex,
-            timeout_sec=0.1,
-        )
+        with _own_node(call_node) as executor:
+            out = mgr.action_request_result(
+                action_name="/fibonacci",
+                action_type="example_interfaces/action/Fibonacci",
+                goal_id_hex=goal_id_hex,
+                timeout_sec=0.1,
+            )
 
         assert "error" not in out
         assert out["status"] == "TIMEOUT"
@@ -796,7 +817,7 @@ def test_action_request_result_timeout(mock_import_module, mock_spin):
 
         mock_client.wait_for_service.assert_called_once()
         mock_client.call_async.assert_called_once()
-        mock_spin.assert_called_once()
+        executor.spin_until_future_complete.assert_called_once()
 
     finally:
         rclpy.shutdown()
@@ -823,8 +844,7 @@ class _FakeClock:
 
 @patch.object(_rm, "message_to_ordereddict")
 @patch.object(importlib, "import_module")
-@patch.object(rclpy, "spin_once")
-def test_action_subscribe_feedback_filters_and_collects(mock_spin_once, mock_import_module, mock_msg_to_dict):
+def test_action_subscribe_feedback_filters_and_collects(mock_import_module, mock_msg_to_dict):
     try:
         rclpy.init()
 
@@ -857,12 +877,10 @@ def test_action_subscribe_feedback_filters_and_collects(mock_spin_once, mock_imp
 
         node.create_subscription.side_effect = _create_subscription
         node.destroy_subscription = MagicMock()
-        mgr.node = node
-
         goal_id_hex = "00112233445566778899aabbccddeeff"
         uuid_bytes = bytes.fromhex(goal_id_hex)
 
-        def _spin_once_effect(_node, timeout_sec=0.1):
+        def _spin_once_effect(timeout_sec=0.1):
             if callbacks:
                 cb = callbacks[0]
                 msg = _FeedbackMsg()
@@ -871,15 +889,15 @@ def test_action_subscribe_feedback_filters_and_collects(mock_spin_once, mock_imp
                 callbacks.clear()
             now.nanoseconds += 10_000_000_000
 
-        mock_spin_once.side_effect = _spin_once_effect
-
-        out = mgr.action_subscribe_feedback(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_id_hex=goal_id_hex,
-            duration_sec=0.01,
-            max_messages=10,
-        )
+        with _own_node(node) as executor:
+            executor.spin_once.side_effect = _spin_once_effect
+            out = mgr.action_subscribe_feedback(
+                action_name="/fibonacci",
+                action_type="example_interfaces/action/Fibonacci",
+                goal_id_hex=goal_id_hex,
+                duration_sec=0.01,
+                max_messages=10,
+            )
 
         assert "error" not in out
         assert out["topic"] == "/fibonacci/_action/feedback"
@@ -896,8 +914,7 @@ def test_action_subscribe_feedback_filters_and_collects(mock_spin_once, mock_imp
     finally:
         rclpy.shutdown()
 
-@patch.object(rclpy, "spin_once")
-def test_action_subscribe_status_collects_frames(mock_spin_once, monkeypatch):
+def test_action_subscribe_status_collects_frames(monkeypatch):
     try:
         rclpy.init()
 
@@ -933,12 +950,10 @@ def test_action_subscribe_status_collects_frames(mock_spin_once, monkeypatch):
 
         node.create_subscription.side_effect = _create_subscription
         node.destroy_subscription = MagicMock()
-        mgr.node = node
-
         uuid_hex = "deadbeefcafebabe0011223344556677"
         uuid_bytes = bytes.fromhex(uuid_hex)
 
-        def _spin_once_effect(_node, timeout_sec=0.1):
+        def _spin_once_effect(timeout_sec=0.1):
             if callbacks:
                 cb = callbacks[0]
                 msg = _GoalStatusArray([_GoalStatus(uuid_bytes, 2, sec=5, nsec=6)])
@@ -946,13 +961,13 @@ def test_action_subscribe_status_collects_frames(mock_spin_once, monkeypatch):
                 callbacks.clear()
             now.nanoseconds += 10_000_000_000
 
-        mock_spin_once.side_effect = _spin_once_effect
-
-        out = mgr.action_subscribe_status(
-            action_name="/fibonacci",
-            duration_sec=0.01,
-            max_messages=10,
-        )
+        with _own_node(node) as executor:
+            executor.spin_once.side_effect = _spin_once_effect
+            out = mgr.action_subscribe_status(
+                action_name="/fibonacci",
+                duration_sec=0.01,
+                max_messages=10,
+            )
 
         assert "error" not in out
         assert out["topic"] == "/fibonacci/_action/status"
@@ -1196,8 +1211,7 @@ def test_subscribe_topic_invalid_message_format(mock_node_cls):
 
 # Test call_service edge cases
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_invalid_format(mock_spin, mock_node_cls):
+def test_call_service_invalid_format(mock_node_cls):
     manager = ROS2Manager()
     
     result = manager.call_service("/test", "invalid_format", {})
@@ -1207,8 +1221,7 @@ def test_call_service_invalid_format(mock_spin, mock_node_cls):
 
 
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_timeout(mock_spin, mock_node_cls):
+def test_call_service_timeout(mock_node_cls):
     try:
         if not rclpy.ok():
             rclpy.init()
@@ -1222,11 +1235,12 @@ def test_call_service_timeout(mock_spin, mock_node_cls):
         mock_client.wait_for_service.return_value = False
         mock_node.create_client.return_value = mock_client
 
-        result = manager.call_service(
-            "/test_service",
-            "example_interfaces/srv/AddTwoInts",
-            {"a": 1, "b": 2}
-        )
+        with _own_node(mock_node):
+            result = manager.call_service(
+                "/test_service",
+                "example_interfaces/srv/AddTwoInts",
+                {"a": 1, "b": 2}
+            )
 
         assert "error" in result
         assert "not available" in result["error"]
@@ -1237,8 +1251,7 @@ def test_call_service_timeout(mock_spin, mock_node_cls):
 
 
 @patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_failed_result(mock_spin, mock_node_cls):
+def test_call_service_failed_result(mock_node_cls):
     try:
         if not rclpy.ok():
             rclpy.init()
@@ -1255,11 +1268,12 @@ def test_call_service_failed_result(mock_spin, mock_node_cls):
         mock_client.call_async.return_value = mock_future
         mock_node.create_client.return_value = mock_client
 
-        result = manager.call_service(
-            "/test_service",
-            "example_interfaces/srv/AddTwoInts",
-            {"a": 1, "b": 2}
-        )
+        with _own_node(mock_node):
+            result = manager.call_service(
+                "/test_service",
+                "example_interfaces/srv/AddTwoInts",
+                {"a": 1, "b": 2}
+            )
 
         assert "error" in result
         assert "Service call failed" in result["error"]
