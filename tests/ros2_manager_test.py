@@ -415,6 +415,8 @@ def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_node_cls):
 import types
 from example_interfaces.action import Fibonacci
 
+_rm._load_type_support(Fibonacci)  # it imports its C module, and the tests below mock import_module
+
 ACTION_TYPE = "example_interfaces/action/Fibonacci"
 ACTION_NAME = "/fibonacci"
 
