@@ -1806,7 +1806,10 @@ class _MCPStreamSession:
             }
 
             tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            try:
+                qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            finally:
+                tmp_node.destroy_node()
 
             def _cb(msg):
                 try:
@@ -1869,6 +1872,7 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
+        sub = None
         try:
             from action_msgs.msg import GoalStatusArray
 
@@ -1884,7 +1888,10 @@ class _MCPStreamSession:
             }
 
             tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            try:
+                qos = self.get_qos_profile_for_topic(tmp_node, topic)
+            finally:
+                tmp_node.destroy_node()
 
             def _cb(msg: "GoalStatusArray"):
                 try:
