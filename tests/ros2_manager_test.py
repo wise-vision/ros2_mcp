@@ -26,6 +26,7 @@ import rclpy
 def _own_node(node):
     """``node`` stands in for the node a call makes for itself; yields that call's executor."""
     executor = MagicMock()
+    node.resolve_service_name = lambda name: name  # no remappings
     with patch.object(_rm, "Node", return_value=node), patch.object(
         _rm, "SingleThreadedExecutor", return_value=executor
     ):

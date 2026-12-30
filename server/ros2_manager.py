@@ -210,6 +210,24 @@ def _action_client(node, action_cls, action_name):
             client.destroy()
 
 
+def _action_entity(node, action_name: str, entity: str) -> str:
+    """The name of one of an action's services or topics. An action client applies remappings (``-r``) to the
+    action name; a client or subscription on the full name does not, and would miss the robot."""
+    return node.resolve_service_name(action_name.rstrip("/")) + "/_action/" + entity
+
+
+_type_support_lock = threading.Lock()
+
+
+def _load_type_support(interface) -> None:
+    """Load the C type support of a generated class in one go. Generated code does it on first use and marks the
+    outer class as loaded before its parts are, which a second thread then finds half loaded."""
+    metaclass = type(interface)
+    with _type_support_lock:
+        if getattr(metaclass, "_TYPE_SUPPORT", True) is None:
+            metaclass.__import_type_support__()
+
+
 def _clamp_timeout(timeout_sec):
     return None if timeout_sec is None else min(timeout_sec, _MAX_SPIN_TIMEOUT_SEC)
 
@@ -943,6 +961,7 @@ class ROS2Manager:
                 return {"error": f"Invalid service type format: {service_type}"}
             module = importlib.import_module(f"{pkg}.srv")
             srv_class = getattr(module, srv)
+            _load_type_support(srv_class)
 
             with _private_node(self.node) as (node, executor):
                 client = node.create_client(srv_class, service_name)
@@ -1434,6 +1453,8 @@ class _MCPStreamSession:
     ) -> dict:
         goal_id = None  # set once the goal request may be out: from then on every error names it
         accepted = None
+        if wait_for_result and not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1449,6 +1470,7 @@ class _MCPStreamSession:
 
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
+            _load_type_support(action_cls)
 
             with _private_node(self.node) as (node, executor), _action_client(
                 node, action_cls, action_name
@@ -1547,6 +1569,10 @@ class _MCPStreamSession:
                     return response
 
                 result_msg = result_future.result()
+                if result_msg is None:
+                    return self._sent_goal_error(
+                        action_name, "The action server sent no result.", goal_id, accepted, wait_for_result
+                    )
                 status_code = int(getattr(result_msg, "status", 0))
                 status_text = GOAL_STATUS.get(status_code, str(status_code))
 
@@ -1611,12 +1637,15 @@ class _MCPStreamSession:
         wait_timeout_sec: float = 3.0,
     ) -> dict:
         """``node`` only says in which context and namespace to call; it is not used for the call itself."""
+        if not _is_positive_finite(wait_timeout_sec):
+            return {"error": f"wait_timeout_sec must be a positive finite number, got {wait_timeout_sec!r}."}
         try:
             srv_mod = importlib.import_module("action_msgs.srv")
             CancelGoal = getattr(srv_mod, "CancelGoal")
+            _load_type_support(CancelGoal)
 
-            service_name = action_name.rstrip("/") + "/_action/cancel_goal"
             with _private_node(node) as (call_node, executor):
+                service_name = _action_entity(call_node, action_name, "cancel_goal")
                 client = call_node.create_client(CancelGoal, service_name)
                 if not client.wait_for_service(timeout_sec=wait_timeout_sec):
                     return {"error": f"Service '{service_name}' not available (timed out)."}
@@ -1700,6 +1729,8 @@ class _MCPStreamSession:
         timeout_sec: float | None = 60.0,
         wait_for_service_sec: float = 3.0,
     ) -> dict:
+        if timeout_sec is not None and not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1719,9 +1750,10 @@ class _MCPStreamSession:
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
 
-            service_name = action_name.rstrip("/") + "/_action/get_result"
+            _load_type_support(action_cls)
             GetResult = action_cls.Impl.GetResultService
             with _private_node(self.node) as (node, executor):
+                service_name = _action_entity(node, action_name, "get_result")
                 client = node.create_client(GetResult, service_name)
                 if not client.wait_for_service(timeout_sec=wait_for_service_sec):
                     return {"error": f"Service '{service_name}' not available (timed out)."}
@@ -1795,12 +1827,12 @@ class _MCPStreamSession:
 
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
+            _load_type_support(action_cls)
             FeedbackMessage = action_cls.Impl.FeedbackMessage
 
             action_name = (action_name or "").strip()
             if not action_name:
                 return {"error": "action_name is required"}
-            topic = action_name.rstrip("/") + "/_action/feedback"
 
             if goal_id_hex:
                 goal_id_hex = goal_id_hex.replace("-", "").strip().lower()
@@ -1808,7 +1840,7 @@ class _MCPStreamSession:
                     return {"error": "goal_id_hex must be 32 hex chars (no dashes)"}
 
             out = {
-                "topic": topic,
+                "topic": None,
                 "action_type": action_type,
                 "goal_id_filter": goal_id_hex,
                 "duration_sec": float(duration_sec),
@@ -1843,6 +1875,7 @@ class _MCPStreamSession:
                     out.setdefault("warn", []).append(str(e))
 
             with _private_node(self.node) as (node, executor):
+                topic = out["topic"] = _action_entity(node, action_name, "feedback")
                 qos = self.get_qos_profile_for_topic(node, topic)
                 node.create_subscription(FeedbackMessage, topic, _cb, qos)
 
@@ -1867,10 +1900,9 @@ class _MCPStreamSession:
             action_name = (action_name or "").strip()
             if not action_name:
                 return {"error": "action_name is required"}
-            topic = action_name.rstrip("/") + "/_action/status"
 
             out = {
-                "topic": topic,
+                "topic": None,
                 "duration_sec": float(duration_sec),
                 "frames": [],
             }
@@ -1917,6 +1949,7 @@ class _MCPStreamSession:
                     out.setdefault("warn", []).append(str(e))
 
             with _private_node(self.node) as (node, executor):
+                topic = out["topic"] = _action_entity(node, action_name, "status")
                 qos = self.get_qos_profile_for_topic(node, topic)
                 node.create_subscription(GoalStatusArray, topic, _cb, qos)
 

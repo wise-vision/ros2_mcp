@@ -119,6 +119,7 @@ def _raise_after_the_send(monkeypatch) -> list[str]:
     def send(self, goal, *args, **kwargs):
         sent.append(bytes(kwargs["goal_uuid"].uuid).hex())
         real(self, goal, *args, **kwargs)
+        time.sleep(0.3)  # it breaks while waiting: a client that is gone at once may take the request with it
         raise RuntimeError("the wait broke")
 
     monkeypatch.setattr(ActionClient, "send_goal_async", send)
