@@ -2,8 +2,8 @@
   "provenance": {
     "release": "2610",
     "package_version": "2610",
-    "git_describe": "2610-71-g9c671db",
-    "source_sha": "9c671db080fcaadf74de666a21ea3aa1a9c27f7e"
+    "git_describe": "2610-97-g04d46cd",
+    "source_sha": "04d46cd08ba77689609216578ccaa6e391425207"
   },
   "tools": [
     {
@@ -558,7 +558,7 @@
     },
     {
       "name": "ros2_subscribe_multiple_topics",
-      "description": "Subscribe to multiple ROS 2 topics at once and return received messages.",
+      "description": "Subscribe to multiple ROS 2 topics at once and return received messages. Topics wait in parallel, each with its own receive window. A new subscription first waits up to MCP_ROS_SUBSCRIBE_DISCOVERY_SEC (default 5 seconds) for a publisher; the receive window starts after that. The reply reports discovery_wait_s (time until a publisher was matched; on Humble until one was visible, followed by up to 1 second to connect) and publisher_count.",
       "input_schema": {
         "properties": {
           "topics": {
@@ -646,11 +646,11 @@
     },
     {
       "name": "ros2_topic_subscribe",
-      "description": "Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.\n            Before **every** use of this tool, the agent must call 'ros2_topic_list'\n            to ensure it has the latest available topics",
+      "description": "Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.\n            A new subscription first waits up to MCP_ROS_SUBSCRIBE_DISCOVERY_SEC (default 5 seconds) for a publisher; the receive window starts after that. The reply reports discovery_wait_s (time until a publisher was matched; on Humble until one was visible, followed by up to 1 second to connect) and publisher_count.\n            Before **every** use of this tool, the agent must call 'ros2_topic_list'\n            to ensure it has the latest available topics",
       "input_schema": {
         "properties": {
           "duration": {
-            "description": "If provided, collects messages for this many seconds.",
+            "description": "If provided, collects messages for this many seconds after discovery.",
             "type": "number"
           },
           "message_limit": {
