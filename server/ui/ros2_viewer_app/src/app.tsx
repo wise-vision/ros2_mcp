@@ -88,7 +88,7 @@ function configSignature(config?: ViewerConfig): string | null {
 }
 
 // Utility functions
-function modeForTopicType(type: string): Mode | null {
+function modeForTopicType(type: string): Exclude<Mode, "plot"> | null {
   if (type === "sensor_msgs/msg/Image" || type === "sensor_msgs/msg/CompressedImage") {
     return "image";
   }
@@ -1357,7 +1357,7 @@ function App() {
   // Keep selection on supported topics (prefer configured topic/type when empty)
   useEffect(() => {
     const selected = selectedTopic ? topics.find((t) => t.name === selectedTopic) : null;
-    const selectedValid = isTopicCompatible(selected, mode);
+    const selectedValid = isTopicCompatible(selected ?? null, mode);
     if (!selectedValid) {
       userSelectedRef.current = false;
     }
