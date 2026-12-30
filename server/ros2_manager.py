@@ -287,15 +287,23 @@ def _private_node(server_node):
 
     The server's node is never spun and gets no clients or subscriptions. When one of its publishers is
     destroyed while it spins, rclpy can leave its callback group locked for good, so that every later call
-    times out; and a shared spin makes one slow call hold up all the others, a cancel included."""
+    times out; and a shared spin makes one slow call hold up all the others, a cancel included.
+
+    It ignores the ROS arguments, so it needs names the server's node has resolved (``_resolve``): remappings must
+    apply exactly once. Action clients apply them from Iron on, but not on Humble, and a goal must never go to
+    another robot than its cancel."""
     node = Node(
         f"mcp_call_{uuid.uuid4().hex[:12]}",
         context=server_node.context,
         namespace=server_node.get_namespace(),
         start_parameter_services=False,
         enable_rosout=False,
-        # Nobody asks a node that lives for one call for its types either (Jazzy and later).
-        parameter_overrides=[Parameter("start_type_description_service", value=False)],
+        use_global_arguments=False,
+        parameter_overrides=[
+            # Nobody asks a node that lives for one call for its types either (Jazzy and later).
+            Parameter("start_type_description_service", value=False),
+            Parameter("use_sim_time", value=bool(server_node.get_parameter("use_sim_time").value)),
+        ],
     )
     executor = None
     try:
@@ -314,10 +322,6 @@ def _private_node(server_node):
 @contextlib.contextmanager
 def _action_client(node, action_cls, action_name):
     """An action client that is destroyed afterwards: ``destroy_node`` does not do that."""
-    if os.environ.get("ROS_DISTRO") == "humble":
-        # Later distros apply remappings to action names, Humble does not. The goal must go where
-        # _action_entity sends the cancel, on every distro.
-        action_name = node.resolve_service_name(action_name)
     client = ActionClient(node, action_cls, action_name)
     try:
         yield client
@@ -326,10 +330,14 @@ def _action_client(node, action_cls, action_name):
             client.destroy()
 
 
-def _action_entity(node, action_name: str, entity: str) -> str:
-    """The name of one of an action's services or topics. An action client applies remappings (``-r``) to the
-    action name; a client or subscription on the full name does not, and would miss the robot."""
-    return node.resolve_service_name(action_name.rstrip("/")) + "/_action/" + entity
+def _resolve(server_node, name: str) -> str:
+    """The absolute name of a service or action, with the server's namespace and remappings applied."""
+    return server_node.resolve_service_name(name)
+
+
+def _action_entity(server_node, action_name: str, entity: str) -> str:
+    """The name of one of an action's services or topics. Remappings are for the action's name, not for this one."""
+    return _resolve(server_node, action_name.rstrip("/")) + "/_action/" + entity
 
 
 _type_support_lock = threading.Lock()
@@ -1080,7 +1088,7 @@ class ROS2Manager:
             _load_type_support(srv_class)
 
             with _private_node(self.node) as (node, executor):
-                client = node.create_client(srv_class, service_name)
+                client = node.create_client(srv_class, _resolve(self.node, service_name))
 
                 if not client.wait_for_service(timeout_sec=3.0):
                     return {"error": f"Service '{service_name}' not available (timed out)."}
@@ -1337,7 +1345,7 @@ class _MCPStreamSession:
             request.time_end = parse_iso8601_to_fulldatetime(params["time_end"])
 
         with _private_node(self.node) as (node, executor):
-            client = node.create_client(service_type, "/get_messages")
+            client = node.create_client(service_type, _resolve(self.node, "/get_messages"))
             if not client.wait_for_service(timeout_sec=3.0):
                 return {"error": "Service '/get_messages' not available (timeout)."}
             future = client.call_async(request)
@@ -1568,7 +1576,7 @@ class _MCPStreamSession:
             _load_type_support(action_cls)
 
             with _private_node(self.node) as (node, executor), _action_client(
-                node, action_cls, action_name
+                node, action_cls, _resolve(self.node, action_name)
             ) as client:
                 if not client.wait_for_server(timeout_sec=3.0):
                     return {
@@ -1740,7 +1748,7 @@ class _MCPStreamSession:
             _load_type_support(CancelGoal)
 
             with _private_node(node) as (call_node, executor):
-                service_name = _action_entity(call_node, action_name, "cancel_goal")
+                service_name = _action_entity(node, action_name, "cancel_goal")
                 client = call_node.create_client(CancelGoal, service_name)
                 if not client.wait_for_service(timeout_sec=wait_timeout_sec):
                     return {"error": f"Service '{service_name}' not available (timed out)."}
@@ -1850,7 +1858,7 @@ class _MCPStreamSession:
             _load_type_support(action_cls)
             GetResult = action_cls.Impl.GetResultService
             with _private_node(self.node) as (node, executor):
-                service_name = _action_entity(node, action_name, "get_result")
+                service_name = _action_entity(self.node, action_name, "get_result")
                 client = node.create_client(GetResult, service_name)
                 if not client.wait_for_service(timeout_sec=wait_for_service_sec):
                     return {"error": f"Service '{service_name}' not available (timed out)."}
@@ -1911,7 +1919,7 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if not math.isfinite(duration_sec):
+        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
             return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             parts = (action_type or "").split("/")
@@ -1974,7 +1982,7 @@ class _MCPStreamSession:
                     out.setdefault("warn", []).append(str(e))
 
             with _private_node(self.node) as (node, executor):
-                topic = out["topic"] = _action_entity(node, action_name, "feedback")
+                topic = out["topic"] = _action_entity(self.node, action_name, "feedback")
                 qos = self.get_qos_profile_for_topic(node, topic)
                 node.create_subscription(FeedbackMessage, topic, _cb, qos)
 
@@ -1993,7 +2001,7 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if not math.isfinite(duration_sec):
+        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
             return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
         try:
             from action_msgs.msg import GoalStatusArray
@@ -2050,7 +2058,7 @@ class _MCPStreamSession:
                     out.setdefault("warn", []).append(str(e))
 
             with _private_node(self.node) as (node, executor):
-                topic = out["topic"] = _action_entity(node, action_name, "status")
+                topic = out["topic"] = _action_entity(self.node, action_name, "status")
                 qos = self.get_qos_profile_for_topic(node, topic)
                 node.create_subscription(GoalStatusArray, topic, _cb, qos)
 

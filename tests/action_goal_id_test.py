@@ -261,6 +261,6 @@ def test_service_calls_survive_publishers_that_come_and_go(manager):
     lost = [r for r in results if "pong" not in r.get("result", "")]
     # The middleware itself drops a reply now and then under this load (seen on CI machines only, with every distro):
     # single timeouts, reported as such. What must never happen is that the server is stuck from then on.
-    assert all("timed out: no reply" in r["error"] for r in lost), lost
+    assert all("timed out: no reply" in r.get("error", "") for r in lost), lost
     assert len(lost) <= 0.05 * len(results), f"{len(lost)} of {len(results)} calls got no reply"
     assert all("pong" in r.get("result", "") for r in after), after
