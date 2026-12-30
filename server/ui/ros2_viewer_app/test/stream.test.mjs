@@ -34,6 +34,21 @@ function plotViewer(t) {
   });
 }
 
+async function startedViewer(t, options) {
+  const viewer = await openViewer(t, options);
+  await viewer.ready();
+  viewer.click("Start");
+  await waitFor(() => viewer.callsTo("ros2_stream_next").length > 0, "the first poll");
+  return viewer;
+}
+
+async function assertNoMorePolls(viewer) {
+  await settle();
+  const polls = viewer.callsTo("ros2_stream_next").length;
+  await settle();
+  assert.equal(viewer.callsTo("ros2_stream_next").length, polls, "the poll loop is still running");
+}
+
 test("plot fields are collected from the streamed messages", async (t) => {
   const viewer = await plotViewer(t);
   await viewer.ready();
@@ -58,4 +73,53 @@ test("after a topic switch the loop collects the new topic's fields, not the old
   viewer.callsTo("ros2_stream_stop")[0].answer();
   await waitFor(() => viewer.selectedFields().includes("b_value"), "the field of /b");
   assert.match(viewer.fieldMeta(), /Fields: 1 \| Selected: 1/);
+});
+
+test("a double click on Start creates one session", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  viewer.button("Start").click();
+  await settle();
+  assert.equal(viewer.callsTo("ros2_stream_start").length, 1);
+});
+
+test("auto-start plus a click creates one session", async (t) => {
+  const viewer = await openViewer(t, { config: { autoStart: true }, hold: ["ros2_stream_start"] });
+  await waitFor(() => viewer.callsTo("ros2_stream_start").length === 1, "the auto-start");
+  viewer.click("Start");
+  await settle();
+  assert.equal(viewer.callsTo("ros2_stream_start").length, 1);
+
+  viewer.callsTo("ros2_stream_start")[0].answer();
+  await waitFor(() => viewer.callsTo("ros2_stream_next").length > 0, "the first poll");
+  assert.equal(viewer.win.document.querySelector("main").className, "is-collapsed");
+});
+
+test("a failed start does not block the next one", async (t) => {
+  let attempts = 0;
+  const viewer = await openViewer(t, {
+    tools: { ros2_stream_start: () => (++attempts === 1 ? { error: "no publisher" } : { session_id: "ok" }) },
+  });
+  await viewer.ready();
+  viewer.click("Start");
+  await waitFor(() => viewer.errorText() === "no publisher", "the start error");
+  viewer.click("Start");
+  await waitFor(() => viewer.callsTo("ros2_stream_next").length > 0, "the first poll");
+  assert.equal(viewer.callsTo("ros2_stream_next")[0].args.session_id, "ok");
+});
+
+test("a view switched while the start is in flight replaces the session", async (t) => {
+  const viewer = await openViewer(t, { hold: ["ros2_stream_start"] });
+  await viewer.ready();
+  viewer.click("Start");
+  viewer.selectView("plot");
+  await settle();
+
+  viewer.hold.length = 0;
+  viewer.callsTo("ros2_stream_start")[0].answer();
+  await waitFor(() => viewer.sessions.length === 2, "the plot session");
+  await settle();
+  assert.deepEqual(viewer.sessions.map((s) => s.kind), ["image", "message"]);
+  assert.deepEqual(viewer.stopped(), ["s1"]);
 });

@@ -754,6 +754,7 @@ function App() {
   const sessionIdRef = useRef<string | null>(null);
   const seqRef = useRef(0);
   const pollingRef = useRef(false);
+  const startInFlightRef = useRef(false);
   const modeRef = useRef<Mode>(mode);
   // The poll loop keeps the callbacks of the render that started it: they read the selection from here.
   const selectedTopicRef = useRef(selectedTopic);
@@ -1188,8 +1189,9 @@ function App() {
       return;
     }
 
-    const shouldAutoCollapse = autoCollapseRef.current;
-    autoCollapseRef.current = false;
+    // One start at a time: a second one would create a server session that nothing stops. If the selection
+    // changed in the meantime, the restart effects below replace the session once it is there.
+    if (startInFlightRef.current) return;
 
     try {
       logLine(`Starting stream for ${topicName} (${modeRef.current})`);
@@ -1230,9 +1232,14 @@ function App() {
         params.target_fps = 20.0;
       }
 
+      startInFlightRef.current = true;
+      const requestedMode = modeRef.current;
       const res = await callTool("ros2_stream_start", params);
       const txt = extractFirstText(res);
       const obj: StreamResponse = JSON.parse(txt || "{}");
+      // Read after the answer: an auto-start ignored while this one was in flight asked to collapse too.
+      const shouldAutoCollapse = autoCollapseRef.current;
+      autoCollapseRef.current = false;
       
       if (obj.error) {
         updateStatus(obj, true);
@@ -1245,7 +1252,7 @@ function App() {
       setRunning(true);
       setPaused(false);
       currentStreamTopicRef.current = topicName;
-      streamModeRef.current = modeRef.current;
+      streamModeRef.current = requestedMode;
       updateStatus("Streaming.");
       logLine(`Streaming session: ${sessionIdRef.current ?? "unknown"}`);
       if (shouldAutoCollapse) {
@@ -1255,6 +1262,8 @@ function App() {
     } catch (e) {
       updateStatus(e, true);
       logLine("Stream start failed.");
+    } finally {
+      startInFlightRef.current = false;
     }
   }, [topics, updateStatus, startPolling, logLine]);
 
