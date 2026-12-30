@@ -229,7 +229,7 @@ class TopicReceiver:
         try:
             return bool(self._node.count_publishers(self._topic_name))
         except RuntimeError:
-            return True  # cannot tell: do not hold the call up for it
+            return False
 
     def _subscribe(self) -> None:
         """(Re-)create the subscription if the QoS the publishers call for has changed."""
@@ -244,6 +244,16 @@ class TopicReceiver:
         )
         self._qos_key = qos_key
 
+    def _count_publishers(self) -> None:
+        count_matched = getattr(self._subscription, "get_publisher_count", None)
+        try:
+            self.publisher_count = (
+                count_matched() if count_matched is not None else self._node.count_publishers(self._topic_name)
+            )
+        except RuntimeError:
+            # An unavailable count must not prevent delivery.
+            self.publisher_count = None
+
     def update(self) -> float:
         """Advance the state. Returns how long the executor may spin before the next update."""
         now = time.monotonic()
@@ -256,19 +266,11 @@ class TopicReceiver:
 
         if self._ready_at is None:
             count_matched = getattr(self._subscription, "get_publisher_count", None)
-            try:
-                self.publisher_count = (
-                    count_matched() if count_matched is not None
-                    else self._node.count_publishers(self._topic_name)
-                )
-            except RuntimeError:
-                # An unavailable count must not prevent delivery.
-                self.publisher_count = None
-
+            self._count_publishers()
             deadline = self._discovery_end
             if count_matched is None and self._seen_at is not None:
                 deadline = min(deadline, self._seen_at + _SUBSCRIBE_SETTLE_SEC)
-            matched = count_matched is not None and self._seen_at is not None and bool(self.publisher_count)
+            matched = count_matched is not None and bool(self.publisher_count)
             if self.received or matched or self.publisher_count is None or now >= deadline:
                 self._ready_at = now
 
@@ -277,6 +279,8 @@ class TopicReceiver:
             limit_reached = self._message_limit and len(self.received) >= self._message_limit
             if limit_reached or (deadline is not None and now >= deadline):
                 self.done = True
+                if self.publisher_count == 0:
+                    self._count_publishers()  # one may have appeared in the window
                 self._node.destroy_subscription(self._subscription)
         return deadline - now if deadline is not None else 0.1
 

@@ -228,7 +228,7 @@ starts, inside and outside Docker.
   still wait indefinitely.
 - `ros2_subscribe_multiple_topics` waits for its topics in parallel; each window starts when its topic is ready.
 
-For each topic the reply includes `discovery_wait_s` and `publisher_count` at the end of discovery. On newer
+For each topic the reply includes `discovery_wait_s` and `publisher_count` at the end of discovery (or of the call, if there was none until then). On newer
 ROS 2 releases the count reflects DDS matches (`matched`); on Humble it is graph visibility (`graph`), and
 `discovery_wait_s` is the time until the publisher was visible. If the count is unavailable, the tool reports
 `None` and continues receiving messages.
