@@ -1,7 +1,8 @@
 # Generated tool reference
 
 `tools.json` and `tools.md` are **generated** by `scripts/gen_tool_docs.py` from the tool
-registry in `server/server.py` (`tool_handlers`, filled by `add_tool_handler(...)` at import).
+registry in `server/server.py` (`all_tool_handlers()`, filled by `add_tool_handler(...)` at import).
+Every tool is listed, also one the generating environment does not offer (the history tool without `lora_msgs`).
 Do not edit them by hand. The `docs-gen` CI job (`.github/workflows/docs_gen.yml`) fails when
 they are out of date.
 

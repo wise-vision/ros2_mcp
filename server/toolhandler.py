@@ -25,6 +25,10 @@ class ToolHandler:
     def get_tool_description(self) -> Tool:
         raise NotImplementedError()
 
+    def unavailable_reason(self) -> str | None:
+        """Why this tool cannot work in this installation (it is then not registered), else None."""
+        return None
+
     def run_tool(
         self, args: dict
     ) -> Sequence[TextContent | ImageContent | EmbeddedResource]:

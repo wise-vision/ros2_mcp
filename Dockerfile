@@ -17,6 +17,11 @@ RUN npm run build
 # inheriting a prebuilt base image, is what lets every distro (including Lyrical and Rolling) build
 # from the official ros:<distro>-ros-base image.
 FROM ros:${ROS_DISTRO}-ros-base AS msgs_build
+# Rolling only: generate the messages with the same up-to-date packages the final stage runs with
+# (see the upgrade there).
+RUN if [ "$ROS_DISTRO" = rolling ]; then \
+      apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 upgrade -y; \
+    fi
 # wisevision_msgs release 2602.
 ARG WISEVISION_MSGS_SHA=a6df52afd3a78a813b45923e4d7f1e04a36377ba
 RUN git init -q /src/wisevision_msgs && \
@@ -60,6 +65,10 @@ COPY --from=ghcr.io/astral-sh/uv:0.9.27 /uv /uvx /usr/local/bin/
 # installed when the distro has them; a missing one fails the build too, unless it is listed in
 # KNOWN_MISSING for that distro, so a package silently disappearing from a release is caught.
 # The image records what it skipped in /etc/ros2_mcp/skipped-packages.
+# Rolling only: its packages change in place, so the base image can be older than the apt repository.
+# Installing on top of it upgrades some packages and not the ones they need (new sensor_msgs, old
+# rosidl_generator_py: the messages no longer import), so upgrade what is installed first. Plain
+# `upgrade` keeps back a package that needs a new one (tf2_kdl, whose split fails to unpack).
 RUN set -eu; \
     REQUIRED="rclpy ros2cli rmw-zenoh-cpp rmw-cyclonedds-cpp common-interfaces action-msgs \
       builtin-interfaces example-interfaces tf2-msgs unique-identifier-msgs map-msgs \
@@ -71,6 +80,7 @@ RUN set -eu; \
       *) KNOWN_MISSING="" ;; \
     esac; \
     apt-get -o Acquire::Retries=3 update; \
+    if [ "$ROS_DISTRO" = rolling ]; then apt-get -o Acquire::Retries=3 upgrade -y; fi; \
     pkgs=""; for p in $REQUIRED; do pkgs="$pkgs ros-$ROS_DISTRO-$p"; done; \
     mkdir -p /etc/ros2_mcp; : > /etc/ros2_mcp/skipped-packages; \
     for p in $OPTIONAL; do \

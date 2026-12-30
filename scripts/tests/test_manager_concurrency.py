@@ -16,10 +16,10 @@ the host (and, in CI, deterministically — the fakes win over the real rclpy
 because they are installed into sys.modules first):
 
 - F2 (review round 1): two concurrent service-call-shaped operations through
-  the manager must not re-enter rclpy's global executor. The fake
-  ``rclpy.spin_until_future_complete`` raises the real Jazzy error
-  ("Executor is already spinning") on overlap; on the unfixed code the second
-  call returns that error, with the spin lock both succeed.
+  the manager must not clash over an executor or a node. The fake spins raise
+  the real Jazzy error ("Executor is already spinning") when two calls overlap
+  on rclpy's global executor, on one executor or on one node; both calls must
+  succeed while they overlap.
 - Bounds: the multi-topic publish schema advertises the same 300 s duration
   maximum as the single-topic schema (round 1 only enforced it server-side).
 """
@@ -31,8 +31,8 @@ import tempfile
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 
-# Installs fake rclpy/rosidl/message modules and a global-executor stand-in
-# that raises on overlapping spins, exactly like the real executor does
+# Installs fake rclpy/rosidl/message modules and executor stand-ins that
+# raise on overlapping spins, exactly like the real executor does
 # (rclpy/executors.py: "Executor is already spinning").
 FAKES = r'''
 import sys, threading, time, types
@@ -49,39 +49,60 @@ def _mod(name, **attrs):
 
 class _FakeNodeBase:
     def __init__(self, *args, **kwargs):
+        self.context = mock.MagicMock()
+
+    def create_client(self, *args, **kwargs):
+        return mock.MagicMock()
+
+    def destroy_node(self):
         pass
 
 _spin_state_lock = threading.Lock()
-_spinning = False
+_spinning = set()
 _spin_entered = threading.Event()
+_overlapping = []
 
-def _enter_spin():
-    global _spinning
+def _enter_spin(*spun):
     with _spin_state_lock:
-        if _spinning:
+        if _spinning.intersection(spun):
             raise RuntimeError("Executor is already spinning")
-        _spinning = True
+        if _spinning:
+            _overlapping.append(spun)
+        _spinning.update(spun)
     _spin_entered.set()
 
-def _leave_spin():
-    global _spinning
+def _leave_spin(*spun):
     with _spin_state_lock:
-        _spinning = False
+        _spinning.difference_update(spun)
+
+def _spin(seconds, *spun):
+    _enter_spin(*spun)
+    try:
+        time.sleep(seconds)  # hold it so a concurrent spin overlaps
+    finally:
+        _leave_spin(*spun)
 
 def spin_until_future_complete(node, future, timeout_sec=None):
-    _enter_spin()
-    try:
-        time.sleep(0.2)  # hold the "executor" so a concurrent spin overlaps
-        return future
-    finally:
-        _leave_spin()
+    _spin(0.2, "global executor")
 
 def spin_once(node, timeout_sec=None):
-    _enter_spin()
-    try:
-        time.sleep(0.05)
-    finally:
-        _leave_spin()
+    _spin(0.05, "global executor")
+
+class _FakeExecutor:
+    def __init__(self, *args, **kwargs):
+        self.nodes = []
+
+    def add_node(self, node):
+        self.nodes.append(node)
+
+    def spin_until_future_complete(self, future, timeout_sec=None):
+        _spin(0.2, self, *self.nodes)
+
+    def spin_once(self, timeout_sec=None):
+        _spin(0.05, self, *self.nodes)
+
+    def shutdown(self):
+        pass
 
 rclpy = _mod("rclpy",
     spin_until_future_complete=spin_until_future_complete,
@@ -101,8 +122,9 @@ def _mock_mod(name):
 
 _mod("rclpy.node", Node=_FakeNodeBase)
 for _name in ("rclpy.qos", "rclpy.action", "rclpy.executors", "rclpy.task",
-              "rclpy.serialization"):
+              "rclpy.serialization", "rclpy.parameter"):
     _mock_mod(_name)
+rclpy.executors.SingleThreadedExecutor = _FakeExecutor
 for _name in ("rosidl_runtime_py", "rosidl_runtime_py.utilities",
               "rosidl_runtime_py.set_message", "builtin_interfaces.msg",
               "std_msgs.msg", "sensor_msgs.msg", "nav_msgs.msg"):
@@ -115,7 +137,7 @@ from unittest import mock
 
 import server.ros2_manager as rm
 
-node = mock.MagicMock()  # create_client/wait_for_service/call_async all mocked
+node = mock.MagicMock()  # the server's node
 with mock.patch.object(rm, "ServiceNode", return_value=node):
     manager = rm.ROS2Manager()
 
@@ -146,6 +168,7 @@ for tag in ("first", "second"):
     assert "error" not in results[tag], (
         f"concurrent service call '{tag}' failed: {results[tag]}"
     )
+assert _overlapping, "the calls did not overlap, this proves nothing"
 print("F2 OK:", results)
 '''
 

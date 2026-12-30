@@ -97,6 +97,14 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   for at most 5 seconds, until reliable subscribers acknowledged the message, and only then removes the publisher.
   The result gains `acknowledged`; `false` comes with a `warning` and means some reliable subscriber had not
   acknowledged in time (the status stays `published`).
+- Dependencies with known vulnerabilities are updated: `mcp` 1.30.0 (now the minimum), `certifi` 2026.11.20, and Pillow
+  13.0.0 on Python 3.11 and later. Humble (Python 3.10) stays on Pillow 12.3.0: Pillow 13 does not support it.
+- `sensor_msgs/CompressedImage` data is decoded only as JPEG or PNG. Before, whoever published on a topic could make
+  the server run any image decoder Pillow has. Other formats (`compressed_image_transport`'s `tiff` included) now
+  return an error that names the accepted formats.
+- `ros2_get_messages_stored_in_influx_data_base` is listed only where the `lora_msgs` package (WiseVision Data Black
+  Box) is installed; before, it answered `No module named 'lora_msgs'`. Calling it without the package now says what
+  is missing. The Docker images contain the package and keep the tool (#70).
 - `ros2_cancel_action_goal` with a goal id failed on every call (`'ROS2Manager' object has no attribute
   '_hex_to_uuid_bytes'`).
 - `ros2_send_action_goal` answered `"goal_id": null` for accepted goals, so they could not be cancelled.
@@ -109,8 +117,15 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   `ros2_action_subscribe_feedback` no longer leave a temporary ROS node behind on every call.
 - Choosing QoS for one topic no longer changes the default QoS profile that later publishers and subscriptions start
   from.
-- A tool that spins the server's node no longer fails with `InvalidHandle` when a publisher is destroyed at that
-  moment; the spin is retried within the same timeout.
+- Service and action calls no longer share the server's node: each one brings its own and removes it afterwards. A
+  publisher removed while another call was waiting could fail that call with `InvalidHandle` and could leave every
+  later service and action call timing out. A hung service call no longer delays a cancel or any other call.
+- `ros2_action_request_result` failed on every real action (`type object ... has no attribute 'GetResult'`).
+- `ros2_send_action_goal` keeps the `goal_id` in every error that happens after the goal was sent, and says the goal
+  may be running. With `wait_for_result` it also tries to cancel the goal, and the answer says in `cancel_confirmed`
+  whether the action server accepted that.
+- `ros2_cancel_action_goal` that gets no answer in time says the cancel is not confirmed and may still take effect.
+- Action calls no longer leave an action client behind on every call.
 - The viewer-only tools now reach the client with their `ui_only` mark in `_meta`.
 - The ROS 2 Viewer App no longer leaves stream sessions running on the server:
   - a double click on **Start**, or auto-start plus a click, creates one session instead of two;
