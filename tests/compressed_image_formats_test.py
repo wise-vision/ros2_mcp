@@ -104,3 +104,11 @@ def test_other_formats_are_refused_and_the_accepted_ones_named(path, image_forma
     image = path(_msg(image_format, label))
     assert "data" not in image
     assert "JPEG" in image["error"] and "PNG" in image["error"]
+
+
+@pytest.mark.parametrize("path", PATHS)
+def test_an_empty_frame_labelled_jpeg_is_an_error(path):
+    msg = _msg("JPEG", "jpeg")
+    msg.data = b""
+    image = path(msg)
+    assert "data" not in image and "JPEG" in image["error"]

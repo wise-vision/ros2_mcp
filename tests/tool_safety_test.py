@@ -78,9 +78,8 @@ def test_default_mode_registers_everything():
     assert tool_safety.MUTATING_TOOLS <= names
 
 
-def test_every_registered_tool_is_classified():
-    srv.configure_tools(read_only=False)
-    registered = set(srv.tool_handlers)
+def test_every_known_tool_is_classified():
+    registered = set(srv.all_tool_handlers())  # also a tool whose dependency is missing here
     classified = set(tool_safety.READ_ONLY_TOOLS) | set(tool_safety.MUTATING_TOOLS)
     unreviewed = registered - classified
     stale = classified - registered
