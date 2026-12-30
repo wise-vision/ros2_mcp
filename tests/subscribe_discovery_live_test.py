@@ -207,6 +207,28 @@ def test_the_latched_message_of_a_node_that_starts_late_is_delivered(ros, subscr
 
 
 @both
+@pytest.mark.parametrize("wait", ["5", "0"], ids=["during the wait", "in the window"])
+def test_a_late_latched_publisher_gets_a_latched_subscription(ros, reliable_default, subscribe, wait, monkeypatch):
+    """Seen from another node, because delivery alone proves nothing: Fast DDS often hands an old message to a
+    volatile subscription too. The publisher stays silent, so no message can end the call early."""
+    manager, peer = ros
+    monkeypatch.setenv(WAIT_ENV, wait)
+    peer.list_topic("/late_latched")
+    _listed(manager, "/late_latched")
+    timer = threading.Timer(0.8, lambda: peer.node.create_publisher(String, "/late_latched", LATCHED))
+    peer.timers.append(timer)
+    call = threading.Thread(target=lambda: subscribe(manager, "/late_latched", duration=3.0), daemon=True)
+    seen = set()
+    call.start()
+    timer.start()
+    while call.is_alive():
+        infos = peer.node.get_subscriptions_info_by_topic("/late_latched")
+        seen |= {i.qos_profile.durability for i in infos}
+        time.sleep(0.02)
+    assert QoSDurabilityPolicy.TRANSIENT_LOCAL in seen, seen
+
+
+@both
 @pytest.mark.parametrize("wait", ["0", "0.3"], ids=["wait off", "wait over"])
 def test_a_publisher_that_appears_in_the_window_is_heard(ros, reliable_default, subscribe, wait, monkeypatch):
     """The wait is over, or switched off, but the caller is still listening: QoS must still follow the publisher."""
