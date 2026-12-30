@@ -26,6 +26,7 @@ from rclpy.action import ActionClient, ActionServer, CancelResponse
 from rclpy.action.client import ClientGoalHandle
 from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.executors import MultiThreadedExecutor
+from std_srvs.srv import Trigger
 
 from server.ros2_manager import ROS2Manager
 
@@ -46,12 +47,12 @@ def manager():
 class _Server:
     """A Fibonacci server whose goals run until they are cancelled."""
 
-    def __init__(self, name: str, cancel: CancelResponse):
+    def __init__(self, name: str, cancel: CancelResponse, context=None):
         self.name = name
         self.accepted: list[str] = []
         self.cancelled: list[str] = []
         self._stop = threading.Event()
-        self._node = rclpy.create_node("goal_errors_server")
+        self._node = rclpy.create_node("goal_errors_server", context=context, use_global_arguments=context is None)
         self._server = ActionServer(
             self._node,
             Fibonacci,
@@ -60,7 +61,7 @@ class _Server:
             callback_group=ReentrantCallbackGroup(),
             cancel_callback=lambda _goal: cancel,
         )
-        self._executor = MultiThreadedExecutor(num_threads=4)
+        self._executor = MultiThreadedExecutor(num_threads=4, context=context)
         self._executor.add_node(self._node)
         self._thread = threading.Thread(target=self._spin, daemon=True)
         self._thread.start()
@@ -220,22 +221,42 @@ def test_a_cancel_that_is_never_answered_is_not_confirmed(manager):
 # --- remapped actions ------------------------------------------------------------------------------
 
 
-@pytest.fixture
-def remapped():
-    """The server started with ``--ros-args -r /aliased:=/goal_errors_real``. An action client follows the remapping;
-    a plain client or subscription on "/aliased/_action/..." does not."""
+REMAPPINGS = {
+    "one": ["-r", "/aliased:=/goal_errors_real"],
+    # A name is remapped once. Whoever does it twice ends up on "/elsewhere", or back on "/aliased".
+    "chained": ["-r", "/aliased:=/goal_errors_real", "-r", "/goal_errors_real:=/elsewhere"],
+    "swapped": ["-r", "/aliased:=/goal_errors_real", "-r", "/goal_errors_real:=/aliased"],
+}
+
+
+@pytest.fixture(params=REMAPPINGS)
+def remapped(request, monkeypatch):
+    """The server started with remappings. Action clients follow them from Iron on, but not on Humble; a plain client
+    or subscription on "/aliased/_action/..." never does. Nothing may depend on what the environment claims."""
     if rclpy.ok():
         rclpy.shutdown()
-    rclpy.init(args=["--ros-args", "-r", "/aliased:=/goal_errors_real"])
+    rclpy.init(args=["--ros-args", *REMAPPINGS[request.param]])
     m = ROS2Manager()
     m._discovery_warmed_up = True
-    action = _Server("/goal_errors_real", CancelResponse.ACCEPT)
+    # The robot is another process: it has its own arguments.
+    context = rclpy.Context()
+    rclpy.init(context=context, args=[])
+    action = _Server("/goal_errors_real", CancelResponse.ACCEPT, context=context)
     yield m, action
     action.close()
+    rclpy.shutdown(context=context)
     rclpy.shutdown()
 
 
-def test_a_result_timeout_cancels_a_remapped_goal(remapped):
+@pytest.fixture(params=[None, "humble", "jazzy"], ids=["ROS_DISTRO unset", "ROS_DISTRO=humble", "ROS_DISTRO=jazzy"])
+def claimed_distro(request, monkeypatch):
+    if request.param is None:
+        monkeypatch.delenv("ROS_DISTRO", raising=False)
+    else:
+        monkeypatch.setenv("ROS_DISTRO", request.param)
+
+
+def test_a_result_timeout_cancels_a_remapped_goal(remapped, claimed_distro):
     manager, action = remapped
     response = manager.send_action_goal("/aliased", ACTION_TYPE, {"order": 3}, wait_for_result=True, timeout_sec=0.5)
     assert response["cancel_confirmed"] is True, response
@@ -253,6 +274,39 @@ def test_the_other_action_tools_follow_the_remapping_too(remapped):
     assert cancel.get("return_code") == 0, cancel
     result = manager.action_request_result("/aliased", ACTION_TYPE, goal_id, timeout_sec=5.0)
     assert result.get("status") == "CANCELED", result
+
+
+def test_a_service_call_follows_the_remapping_once():
+    if rclpy.ok():
+        rclpy.shutdown()
+    rclpy.init(args=["--ros-args", "-r", "/asked:=/answers", "-r", "/answers:=/elsewhere", "-r", "__ns:=/robot"])
+    context = rclpy.Context()
+    rclpy.init(context=context, args=[])
+    node = rclpy.create_node("answering", context=context, use_global_arguments=False)
+    node.create_service(Trigger, "/answers", lambda _req, res: Trigger.Response(success=True, message="pong"))
+    node.create_service(Trigger, "/robot/relative", lambda _req, res: Trigger.Response(success=True, message="pong"))
+    executor = MultiThreadedExecutor(num_threads=2, context=context)
+    executor.add_node(node)
+    stop = threading.Event()
+
+    def spin():
+        while not stop.is_set():
+            executor.spin_once(timeout_sec=0.05)
+
+    thread = threading.Thread(target=spin, daemon=True)
+    thread.start()
+    try:
+        manager = ROS2Manager()
+        for name in ("/asked", "relative"):
+            answer = manager.call_service(name, "std_srvs/srv/Trigger", {}, timeout_sec=5.0)
+            assert "pong" in answer.get("result", ""), (name, answer)
+    finally:
+        stop.set()
+        thread.join(3.0)
+        executor.shutdown()
+        node.destroy_node()
+        rclpy.shutdown(context=context)
+        rclpy.shutdown()
 
 
 # --- waits that cannot work, results that are none ---------------------------------------------------
@@ -278,7 +332,7 @@ def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent
     assert server.accepted == []
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf")])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None])
 def test_no_action_tool_can_be_told_to_listen_forever(manager, bad):
     box: dict = {}
 
