@@ -89,9 +89,8 @@
         },
         {
           "name": "MCP_ROS_DISCOVERY_DELAY_SEC",
-          "description": "Minimum delay (seconds) before the first tool proceeds (in addition to stability check)",
-          "isRequired": false,
-          "value": "3.5"
+          "description": "Minimum time (seconds) the first tool call waits for discovery (default: 3.5, but never more than MCP_ROS_DISCOVERY_TIMEOUT_SEC)",
+          "isRequired": false
         }
       ]
     }

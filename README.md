@@ -5,6 +5,7 @@
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen)](LICENSE)
 ![ROS 2 Humble](https://img.shields.io/badge/ROS%202-Humble-blue)
 ![ROS 2 Jazzy](https://img.shields.io/badge/ROS%202-Jazzy-purple)
+![ROS 2 Lyrical](https://img.shields.io/badge/ROS%202-Lyrical-teal)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 [![Docker pulls](https://img.shields.io/docker/pulls/wisevision/ros2_mcp?logo=docker)](https://hub.docker.com/r/wisevision/ros2_mcp)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2?logo=discord)](https://discord.gg/9aSw6HbUaw)
@@ -106,7 +107,7 @@ Other open-source ROS MCP servers exist. They make different trade-offs; pick by
 | | **ROS2 MCP** (this repo) | [robotmcp/ros-mcp-server](https://github.com/robotmcp/ros-mcp-server) | [LCAS/ros2_mcp](https://github.com/LCAS/ros2_mcp) |
 |---|---|---|---|
 | How it reaches ROS | `rclpy`, directly on the ROS 2 graph (runs where ROS 2 is sourced, or in the Docker image) | `rosbridge` WebSocket; the MCP server can run on a different machine from the robot | ROS 2 package built in your colcon workspace |
-| ROS versions | ROS 2 Humble, Jazzy | ROS 1 and ROS 2 | ROS 2 Humble, Iron, Jazzy (per its README) |
+| ROS versions | ROS 2 Humble, Jazzy, Lyrical | ROS 1 and ROS 2 | ROS 2 Humble, Iron, Jazzy (per its README) |
 | Install | Docker image `wisevision/ros2_mcp`, or `uvx`/`uv` from git | `uvx ros-mcp` (on PyPI) | `git clone`, `rosdep`, `colcon build`; Docker Compose with an SSE endpoint |
 | Transports | stdio, Streamable HTTP, SSE | stdio, `http`, `streamable-http` (`--transport`) | SSE endpoint documented |
 | Read-only mode | Yes: mutating tools are not registered, and a test enforces the classification | No such switch found in its code; tools carry the MCP `readOnlyHint` annotation | Its README lists observation features only |

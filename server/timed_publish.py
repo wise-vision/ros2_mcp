@@ -58,6 +58,7 @@ the ROS 2 CI containers.
 """
 
 import asyncio
+import contextlib
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -142,6 +143,7 @@ class TimedPublishRegistry:
 
     def __init__(self) -> None:
         self._signals: dict[str, StopSignal] = {}
+        self._turns: dict[str, list] = {}  # topic key -> [lock, number of users]
 
     @staticmethod
     def key_for(node, topic_name: str) -> str:
@@ -150,6 +152,20 @@ class TimedPublishRegistry:
         absolute spelling of one topic share a key. Raises ``ValueError`` for
         a name ROS rejects."""
         return node.resolve_topic_name((topic_name or "").strip())
+
+    @contextlib.asynccontextmanager
+    async def turn(self, topic_key: str):
+        """Publishes on one topic start in the order they were asked for, also when one has to pause before its
+        message goes out. Never suspends while nobody else holds the turn."""
+        entry = self._turns.setdefault(topic_key, [asyncio.Lock(), 0])
+        entry[1] += 1
+        try:
+            async with entry[0]:  # asyncio.Lock is first come, first served
+                yield
+        finally:
+            entry[1] -= 1
+            if not entry[1]:
+                self._turns.pop(topic_key, None)
 
     def begin(self, topic_key: str) -> StopSignal:
         """Become the timed publish on ``topic_key``: stop the loop already
@@ -353,7 +369,8 @@ async def run_registered_timed_publish(
     unregister its successor. Used by both publishing tools; see the module
     docstring for the ordering guarantees this provides. ``sleep`` is a test
     injection point."""
-    signal = registry.begin(topic_key)
+    async with registry.turn(topic_key):
+        signal = registry.begin(topic_key)
     try:
         return await run_timed_publish_loop(
             publish,

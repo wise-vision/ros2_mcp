@@ -18,6 +18,8 @@ from mcp.types import (
 )
 
 import importlib.util
+import asyncio
+import weakref
 import json
 import threading
 
@@ -49,6 +51,20 @@ def get_ros() -> ros2_manager.ROS2Manager:
                 _ros_instance = ros2_manager.ROS2Manager()
     _ros_instance.warm_up_discovery()
     return _ros_instance
+
+
+# One lock per event loop: calls that arrive during the discovery wait continue in the order they came in.
+_arrivals: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+async def without_blocking(get):
+    """``get()``, one of the ``get_ros`` functions, from the event loop. The first call waits for ROS 2 discovery,
+    several seconds in a container; that happens in a worker thread, so that other clients are served meanwhile."""
+    async with _arrivals.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        ros = _ros_instance
+        if ros is not None and ros.node.context.ok() and ros._discovery_warmed_up:
+            return get()
+        return await asyncio.to_thread(get)
 
 
 class ROS2TopicList(toolhandler.ToolHandler):
@@ -164,10 +180,16 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
         force_call = args.get("force_call")
 
         ros = get_ros()
-        # Check if service exists
+        # Check if service exists, under the name the call will reach (namespace and remappings applied)
+        try:
+            resolved_name = ros.resolve_service_name(service_name)
+        except Exception as e:
+            error = {"error": f"Invalid service name {service_name!r}: {e}"}
+            return [TextContent(type="text", text=json.dumps(error, indent=2))]
         available_services = [srv["service_name"] for srv in ros.list_services()]
-        if service_name not in available_services:
-            error = {"error": f"Service '{service_name}' is not available."}
+        if resolved_name not in available_services:
+            asked = f"'{service_name}'" + (f" (here '{resolved_name}')" if resolved_name != service_name else "")
+            error = {"error": f"Service {asked} is not available."}
             return [TextContent(type="text", text=json.dumps(error, indent=2))]
         # Get required fields
         required_fields = ros.get_request_fields(service_type)
@@ -460,7 +482,7 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
         frequency = args.get("frequency")
         duration = args.get("duration")
 
-        ros = get_ros()
+        ros = await without_blocking(get_ros)
 
         if args.get("cancel_active_publish"):
             cancel_result = ros.cancel_timed_publish(topic_name)

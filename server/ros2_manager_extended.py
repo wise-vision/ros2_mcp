@@ -232,8 +232,8 @@ class ExtendedROS2Manager:
                 results[topic_name] = f"Invalid message type: {e}"
                 continue
 
-            freq = config.get("frequency", 1.0)
-            duration = config.get("duration", 5.0)
+            freq = 1.0 if config.get("frequency") is None else config["frequency"]
+            duration = 5.0 if config.get("duration") is None else config["duration"]
             timing_error = validate_timed_publish_args(freq, duration)
             if timing_error:
                 results[topic_name] = f"Invalid config: {timing_error}"

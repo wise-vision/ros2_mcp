@@ -108,6 +108,14 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   the robot, and a first publish did not reach every subscriber.
 - `ros2_topic_publish` reports `subscribers`, how many were connected when a single message went out. `0` means nobody
   received it.
+- A single `ros2_topic_publish` to a best-effort subscriber takes 0.2 seconds longer, so that the message is not lost
+  while the publisher connects or goes away. The reply says when a subscriber cannot confirm a message.
+- `ros2_service_call` accepts remapped and relative service names, and checks the service it will really call.
+- The discovery wait of the first call no longer blocks other clients when that call is a publish.
+- `ros2_action_subscribe_feedback` and `ros2_action_subscribe_status` refuse a negative duration.
+- The Docker images no longer contain `python3-pip`, `build-essential`, `python3-colcon-common-extensions` and
+  `action-tutorials-interfaces`. Images built on top of ours have to install what they need.
+- For Python callers: `publish_to_topic` and `publish_multiple_topics` are coroutines now.
 - Dependencies with known vulnerabilities are updated: `mcp` 1.30.0 (now the minimum), `certifi` 2026.11.20, and Pillow
   13.0.0 on Python 3.11 and later. Humble (Python 3.10) stays on Pillow 12.3.0: Pillow 13 does not support it.
 - `sensor_msgs/CompressedImage` data is decoded only as JPEG or PNG. Before, whoever published on a topic could make
