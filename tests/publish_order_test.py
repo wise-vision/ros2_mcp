@@ -13,8 +13,8 @@
 Random sequences of publishes, timed publishes (one or several topics), cancels and withdrawn requests go through the
 real tools; only the ROS publishers are fakes that write down who published when. The rules, for calls on one topic:
 
-1. once a call has started, nothing of an older call is published any more (an older single message that was still
-   pausing goes out first);
+1. once a call has started or published, nothing of an older call is published any more (an older single message that
+   was still pausing goes out first);
 2. a withdrawn request publishes nothing from that moment on;
 3. a single message that was not withdrawn is published exactly once;
 4. a cancel says ``was_active`` when the call before it was a drive, and nobody is left registered at the end.
@@ -63,10 +63,11 @@ def world(monkeypatch):
     monkeypatch.setattr(rm, "BEST_EFFORT_PAUSE_SEC", 0.02)
     srv.configure_tools(read_only=False)
     manager = tools_ros2.get_ros()
-    logs = {}
+    logs, publishers = {}, []
 
     def create(_type, topic, _qos):
-        return FakePublisher(logs[topic])
+        publishers.append(FakePublisher(logs[topic]))
+        return publishers[-1]
 
     def destroy(publisher):
         publisher.alive = False
@@ -74,7 +75,9 @@ def world(monkeypatch):
     monkeypatch.setattr(manager.node, "create_publisher", create)
     monkeypatch.setattr(manager.node, "destroy_publisher", destroy)
     monkeypatch.setattr(manager, "_best_effort_subscribers", lambda topic: int("best_effort" in topic))
-    yield manager, logs
+    yield manager, logs, publishers
+    # Before the shutdown: from Lyrical on it destroys publishers until none is left, which a fake never achieves.
+    monkeypatch.undo()
     rclpy.shutdown()
 
 
@@ -131,6 +134,8 @@ def _violations(kinds, answers, log):
         elif event == "withdraw":
             withdrawn.add(number)
         elif event == "publish":
+            if published and number < max(published):
+                yield f"call {number} published after call {max(published)} had published"
             published.append(number)
             if number < newest:
                 yield f"call {number} published after call {newest} had started"
@@ -142,6 +147,12 @@ def _violations(kinds, answers, log):
         elif kind == "single" and answer is not None:
             if published.count(number) != 1 or json.loads(answer)["status"] != "published":
                 yield f"single {number} was published {published.count(number)} times: {answer}"
+        elif kind == "drive" and answer is not None:
+            if json.loads(answer).get("status") not in ("published", "stopped"):
+                yield f"drive {number} answered {answer}"
+        elif kind == "several" and answer is not None:
+            if "Publishing started" not in answer:
+                yield f"several {number} answered {answer}"
         elif kind == "cancel" and answer is not None:
             if published.count(number):
                 yield f"cancel {number} published something"
@@ -153,7 +164,7 @@ def _violations(kinds, answers, log):
 
 @pytest.mark.parametrize("reliability", ["reliable", "best_effort"])
 def test_the_newest_call_wins_in_any_order(world, reliability):
-    manager, logs = world
+    manager, logs, publishers = world
     topics = {seed: f"/{reliability}_{seed}" for seed in range(SEQUENCES)}
     logs.update({topic: [] for topic in topics.values()})
 
@@ -174,6 +185,7 @@ def test_the_newest_call_wins_in_any_order(world, reliability):
     assert not broken, f"{len(broken)} of {SEQUENCES} sequences, first seed {seed}: {broken[seed]}"
     registry = manager._timed_publish_registry
     assert registry._signals == {} and registry._pausing == {}
+    assert not [p for p in publishers if p.alive], "a publisher was never destroyed"
     # The sequences must really contain what the rules are about.
     events = [event for topic in topics.values() for event, _ in logs[topic]]
     assert events.count("withdraw") > 100 and events.count("publish") > 1000
