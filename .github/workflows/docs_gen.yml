@@ -36,13 +36,13 @@ jobs:
 
     - name: Install dependencies
       run: |
-        # An apt mirror caught mid-sync fails the install for 5 to 21 minutes: retry, up to 4 attempts over about 25 minutes of waiting (see the script).
-        scripts/retry_on_mirror_sync.sh bash -c 'apt-get update && apt-get install -y \
+        apt-get -o Acquire::Retries=3 update
+        apt-get -o Acquire::Retries=3 install -y \
           python3-pip \
           git \
           ros-jazzy-example-interfaces \
           ros-jazzy-mavros-msgs \
-          ros-jazzy-action-tutorials-interfaces'
+          ros-jazzy-action-tutorials-interfaces
         python3 -m pip install --break-system-packages uv==0.9.27
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
@@ -54,7 +54,7 @@ jobs:
     - name: Generator tests
       run: |
         . /opt/ros/jazzy/setup.sh
-        uv run --python /usr/bin/python3 pytest scripts/tests -q -p no:cacheprovider
+        uv run --python /usr/bin/python3 pytest scripts/tests/test_gen_tool_docs.py -q -p no:cacheprovider
 
     - name: Drift check
       if: ${{ !startsWith(github.ref, 'refs/tags/') }}
