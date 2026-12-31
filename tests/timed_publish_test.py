@@ -8,424 +8,262 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""Timed publishing must not block the server, must be stoppable, and the
-stop message must be the last one on the topic.
-
-Regression tests for wise-vision/ros2_mcp#77 (review round 2): a continuous
-``ros2_topic_publish`` (frequency x duration) runs as a coroutine on the
-server's event loop inside the request's own task. That single design choice
-is what these tests pin down:
-
-- the loop never blocks the event loop (the original #77 defect),
-- a single publish to the same topic, ``cancel_active_publish=true`` and
-  cancelling the request task all stop the loop (F4),
-- no message of a stopped loop can follow the stop message (F1),
-- the 300 s duration cap is enforced before anything is created.
-
-Every long wait is bounded with timeouts plus explicit assertions, so on the
-unfixed code these tests FAIL rather than hang. The pure timing/cancel logic
-is covered on the host by scripts/tests/test_timed_publish.py.
-"""
+"""The timed publish loop: never faster than asked, stoppable at once, bounded. Virtual clock, mostly without ROS."""
 
 import asyncio
-import json
-import time
+import math
+import threading
+from concurrent.futures import ThreadPoolExecutor
 from unittest.mock import MagicMock, patch
 
 import pytest
-import rclpy
 
-from server import server as srv
-import server.ros2_manager as _rm
-import server.tools_ros2 as _tools
-from server.ros2_manager import ROS2Manager
+from server import timed_publish as tp
 from server.ros2_manager_extended import ExtendedROS2Manager
+from server.toolhandler import ToolHandler, execute_tool_handler
+from server.tools_ros2 import ROS2TopicPublish
+from server.tools_ros2_extended import PublishMultipleTopicsTool
+
+EPS = 1e-9
 
 
-def _ensure_rclpy():
-    if not rclpy.ok():
-        rclpy.init()
+def run_loop(frequency, duration, wake=lambda request, n: request, on_sleep=None, **loop_args):
+    """Run the loop on a virtual clock; ``wake(request, n)`` is how far the n-th sleep moves it.
+    Returns (outcome, publish times, number of sleeps, time the loop ended)."""
+    origin = 1000.0
+    now = [origin]
+    times, sleeps, reads = [], [], []
 
+    def clock():
+        reads.append(1)
+        assert len(reads) < 5000, "the loop spins"
+        return now[0]
 
-def _new_manager(mock_node_cls) -> ROS2Manager:
-    mock_node = MagicMock()
-    # A mock node has no ROS name resolution; mimic it for the default
-    # namespace (the namespaced case runs on a real node in
-    # tests/timed_publish_live_test.py).
-    mock_node.resolve_topic_name.side_effect = lambda name: name if name.startswith("/") else f"/{name}"
-    mock_node_cls.return_value = mock_node
-    manager = ROS2Manager()
-    # Skip the container discovery warm-up (it would spin the mocked node for
-    # up to MCP_ROS_DISCOVERY_TIMEOUT_SEC on the first tool call).
-    manager._discovery_warmed_up = True
-    return manager
+    async def sleep(seconds):
+        sleeps.append(seconds)
+        if on_sleep is not None:
+            on_sleep(len(sleeps))
+        now[0] += wake(seconds, len(sleeps))
 
-
-def _result_json(contents) -> dict:
-    assert contents, "tool call returned no content"
-    return json.loads(contents[0].text)
-
-
-@patch.object(_rm, "ServiceNode")
-def test_timed_publish_does_not_block_event_loop(mock_node_cls):
-    """While a timed publish runs, another tool call must be served promptly."""
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        with patch.object(_tools, "_ros_instance", manager):
-
-            async def scenario():
-                timed = asyncio.create_task(
-                    srv.call_tool(
-                        "ros2_topic_publish",
-                        {
-                            "topic_name": "/cmd_vel",
-                            "message_type": "std_msgs/msg/String",
-                            "data": {"data": "moving"},
-                            "frequency": 10.0,
-                            "duration": 2.5,
-                        },
-                    )
-                )
-                stop = asyncio.create_task(
-                    srv.call_tool(
-                        "ros2_topic_publish",
-                        {
-                            "topic_name": "/emergency_stop",
-                            "message_type": "std_msgs/msg/String",
-                            "data": {"data": "stop"},
-                        },
-                    )
-                )
-                start = time.monotonic()
-                stop_contents = await stop
-                stop_wait = time.monotonic() - start
-                timed_contents = await timed
-                return stop_wait, stop_contents, timed_contents
-
-            stop_wait, _stop_contents, timed_contents = asyncio.run(scenario())
-
-        # Before the fix the publish loop blocked the event loop (round 0)
-        # or a worker of the bounded to_thread pool (round 1), so the stop
-        # call could not be served while it ran.
-        assert stop_wait < 1.0, (
-            f"a single publish waited {stop_wait:.2f}s while a timed publish "
-            "was running on another topic"
-        )
-        timed_result = _result_json(timed_contents)
-        assert timed_result["status"] == "published"
-        assert timed_result["published_count"] >= 1
-        # Backward compatibility: the pre-existing result keys stay.
-        assert {
-            "status",
-            "data",
-            "published_count",
-            "frequency",
-            "duration",
-        } <= set(timed_result)
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-@patch.object(_rm, "ServiceNode")
-def test_duration_above_maximum_is_rejected_without_publishing(mock_node_cls):
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        result = asyncio.run(
-            manager.publish_to_topic(
-                "/chatter",
-                "std_msgs/msg/String",
-                {"data": "hello"},
-                frequency=10.0,
-                duration=301.0,
+    # Without the module's clock: a blocking time.sleep in the loop fails at once instead of really sleeping.
+    with patch.object(tp, "time", None):
+        outcome = asyncio.run(
+            tp.run_timed_publish_loop(
+                lambda: times.append(now[0] - origin),
+                frequency=frequency,
+                duration=duration,
+                clock=clock,
+                sleep=sleep,
+                **loop_args,
             )
         )
-        assert "error" in result
-        assert "300" in result["error"]
-        # A rejected request must not leave a publisher behind on the node.
-        manager.node.create_publisher.assert_not_called()
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+    assert outcome["published_count"] == len(times)
+    return outcome, times, len(sleeps), now[0] - origin
 
 
-@patch.object(_rm, "ServiceNode")
-def test_single_publish_to_same_topic_stops_and_orders(mock_node_cls):
-    """F1: a later publish on the same topic stops the running loop, and the
-    stop message is the last message the topic ever sees from the pair."""
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        timed_pub, stop_pub = MagicMock(), MagicMock()
-        manager.node.create_publisher.side_effect = [timed_pub, stop_pub]
-        records = []
-        timed_pub.publish.side_effect = lambda msg: records.append("move")
-        stop_pub.publish.side_effect = lambda msg: records.append("STOP")
-
-        async def scenario():
-            timed = asyncio.create_task(
-                manager.publish_to_topic(
-                    "/cmd_vel",
-                    "std_msgs/msg/String",
-                    {"data": "go"},
-                    frequency=100.0,
-                    duration=30.0,
-                )
-            )
-            while len(records) < 3:
-                await asyncio.sleep(0.005)
-
-            stop = await manager.publish_to_topic(
-                "/cmd_vel", "std_msgs/msg/String", {"data": "stop"}
-            )
-            assert stop["status"] == "published"
-
-            # The stopped call returns a normal result (an MCP client gets no
-            # reply for a request that ends as CancelledError).
-            stopped = await timed
-            assert stopped["status"] == "stopped"
-            assert stopped["stopped_by"] == "newer_publish"
-
-        asyncio.run(scenario())
-        time.sleep(0.05)  # any late publish of the stopped loop would land here
-
-        assert records, "nothing was published"
-        assert records[-1] == "STOP", records
-        assert "move" not in records[records.index("STOP"):], records
-        assert manager._timed_publish_registry.active_topics() == []
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+def gaps(times):
+    return [later - earlier for earlier, later in zip(times, times[1:])]
 
 
-@patch.object(_rm, "ServiceNode")
-def test_cancel_active_publish_tool_stops_running_timed_publish(mock_node_cls):
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        timed_pub = MagicMock()
-        manager.node.create_publisher.return_value = timed_pub
+@pytest.mark.parametrize("frequency,duration", [(100.0, 0.3), (3.0, 1.0), (2.0, 1.2), (0.001, 300.0)])
+def test_one_publish_per_interval_until_the_deadline(frequency, duration):
+    """The last case: an interval longer than the duration must not outlive it."""
+    outcome, times, _, ended = run_loop(frequency, duration)
+    assert times == pytest.approx([i / frequency for i in range(math.ceil(duration * frequency - EPS))], abs=1e-6)
+    assert ended == pytest.approx(duration)
+    assert outcome["stopped_by"] is None
 
-        async def scenario():
-            timed = asyncio.create_task(
-                manager.publish_to_topic(
-                    "/cmd_vel",
-                    "std_msgs/msg/String",
-                    {"data": "go"},
-                    frequency=100.0,
-                    duration=30.0,
-                )
-            )
-            while timed_pub.publish.call_count < 2:
-                await asyncio.sleep(0.005)
 
-            with patch.object(_tools, "_ros_instance", manager):
-                contents = await srv.call_tool(
-                    "ros2_topic_publish",
-                    {
-                        "topic_name": "/cmd_vel",
-                        "message_type": "std_msgs/msg/String",
-                        "data": {"data": "unused"},
-                        "cancel_active_publish": True,
-                    },
-                )
-            cancel_result = _result_json(contents)
-            assert cancel_result["status"] == "cancel_requested"
-            assert cancel_result["was_active"] is True
+def whole_milliseconds(request, _n):
+    """uvloop: under 0.5 ms returns at once, otherwise the request rounded down to milliseconds."""
+    return 0.0 if request < 0.0005 else math.floor(request * 1000 + EPS) / 1000
 
-            stopped = await timed
-            assert stopped["status"] == "stopped"
-            assert stopped["stopped_by"] == "cancel_active_publish"
 
-        asyncio.run(scenario())
-        publish_count = timed_pub.publish.call_count
-        time.sleep(0.05)
-        assert timed_pub.publish.call_count == publish_count, (
-            "publishing continued after cancel_active_publish"
+@pytest.mark.parametrize(
+    "wake,frequency,duration",
+    [
+        (whole_milliseconds, 100.0, 0.3),
+        (whole_milliseconds, 1000.0, 0.05),  # the tolerance is half an interval here, not 1 ms
+        (lambda request, n: max(0.0, request - 0.0007), 100.0, 0.3),  # early publishes must not add up
+        (lambda request, n: 0.0 if n <= 50 else request, 10.0, 1.0),  # a timer that does not move the clock
+        (whole_milliseconds, 0.5, 1.2005),  # woken early within one tick of the deadline
+    ],
+    ids=["uvloop", "uvloop_at_the_cap", "always_early", "broken_timer", "early_at_the_deadline"],
+)
+def test_an_early_wake_never_publishes_faster_than_asked(wake, frequency, duration):
+    _, times, sleeps, ended = run_loop(frequency, duration, wake)
+    interval = 1.0 / frequency
+    assert min(gaps(times), default=interval) >= interval - min(0.001, interval / 2) - EPS
+    assert math.floor(duration * frequency) - 1 <= len(times) <= math.floor(duration * frequency) + 1
+    assert sleeps <= 3 * len(times) + 53, "busy waiting"
+    assert ended <= duration + EPS
+
+
+@pytest.mark.parametrize(
+    "wake,frequency,duration,tolerance",
+    [
+        (lambda request, n: request + 0.15, 10.0, 1.0, 0.0),
+        (lambda request, n: request + (0.2 if n == 1 else 0.0), 100.0, 0.5, 0.0),  # one stall of 20 intervals
+        (lambda request, n: max(0.0, request - 0.0007) if n % 2 else request + 0.03, 100.0, 0.3, 0.001),
+    ],
+    ids=["every_wake_late", "one_stall", "early_and_late"],
+)
+def test_a_late_wake_is_never_followed_by_a_burst(wake, frequency, duration, tolerance):
+    _, times, _, _ = run_loop(frequency, duration, wake)
+    assert len(times) >= 3
+    assert min(gaps(times)) >= 1.0 / frequency - tolerance - EPS, gaps(times)
+    assert times[-1] < duration
+
+
+def test_nothing_is_published_after_the_stop_flag_is_set():
+    stop = tp.StopSignal()
+    outcome, times, sleeps, _ = run_loop(10.0, 5.0, on_sleep=lambda n: n == 4 and stop.stop("x"), stop_signal=stop)
+    assert outcome["stopped_by"] == "x"
+    assert (len(times), sleeps) == (4, 4)
+
+
+def test_nothing_can_run_between_the_stop_check_and_the_publish():
+    """A stopper scheduled right after the check runs after the publish, so its stop message is the last one.
+    An ``await`` between the check and the publish would let it in first."""
+    records, checks = [], []
+    stop = tp.StopSignal()
+
+    def stopper():
+        stop.stop("x")
+        records.append("STOP")
+
+    def context_ok():
+        checks.append(1)
+        if len(checks) == 3:
+            asyncio.get_running_loop().call_soon(stopper)
+        return True
+
+    now = [0.0]
+
+    async def sleep(seconds):
+        await asyncio.sleep(0)  # a real wait yields to the loop
+        now[0] += seconds
+
+    asyncio.run(
+        tp.run_timed_publish_loop(
+            lambda: records.append("move"),
+            frequency=1.0,
+            duration=50.0,
+            clock=lambda: now[0],
+            sleep=sleep,
+            context_ok=context_ok,
+            stop_signal=stop,
         )
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+    )
+    assert records == ["move", "move", "move", "STOP"]
 
 
-@patch.object(_rm, "ServiceNode")
-def test_cancel_active_publish_with_no_active_publish(mock_node_cls):
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        with patch.object(_tools, "_ros_instance", manager):
-            contents = asyncio.run(
-                srv.call_tool(
-                    "ros2_topic_publish",
-                    {
-                        "topic_name": "/quiet_topic",
-                        "message_type": "std_msgs/msg/String",
-                        "data": {"data": "unused"},
-                        "cancel_active_publish": True,
-                    },
-                )
-            )
-        cancel_result = _result_json(contents)
-        assert cancel_result["status"] == "no_active_timed_publish"
-        assert cancel_result["was_active"] is False
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+def test_the_loop_ends_when_ros_is_gone():
+    answers = iter([True, True, True])
+    _, times, _, ended = run_loop(10.0, 30.0, context_ok=lambda: next(answers, False))
+    assert len(times) == 3
+    assert ended < 1.0
 
 
-@patch.object(_rm, "ServiceNode")
-def test_cancelling_the_request_stops_publishing(mock_node_cls):
-    """F4: MCP request cancellation cancels the timed loop, because the loop
-    runs inside the request's own task."""
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        timed_pub = MagicMock()
-        manager.node.create_publisher.return_value = timed_pub
-
-        async def scenario():
-            with patch.object(_tools, "_ros_instance", manager):
-                request = asyncio.create_task(
-                    srv.call_tool(
-                        "ros2_topic_publish",
-                        {
-                            "topic_name": "/cmd_vel",
-                            "message_type": "std_msgs/msg/String",
-                            "data": {"data": "moving"},
-                            "frequency": 100.0,
-                            "duration": 30.0,
-                        },
-                    )
-                )
-                while timed_pub.publish.call_count < 2:
-                    await asyncio.sleep(0.005)
-
-                request.cancel()
-                with pytest.raises(asyncio.CancelledError):
-                    await request
-
-        asyncio.run(scenario())
-        publish_count = timed_pub.publish.call_count
-        time.sleep(0.05)
-        assert timed_pub.publish.call_count == publish_count, (
-            "publishing continued after the request was cancelled"
+def test_a_stop_wakes_a_slow_loop():
+    async def scenario():
+        registry = tp.TimedPublishRegistry()
+        task = asyncio.create_task(
+            tp.run_registered_timed_publish(registry, "/t", lambda: None, frequency=0.01, duration=5.0)
         )
-        assert manager._timed_publish_registry.active_topics() == []
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+        await asyncio.sleep(0.05)  # in its 100 s wait
+        assert registry.cancel("/t") is True
+        outcome = await asyncio.wait_for(task, 1.0)
+        assert outcome["stopped_by"] == "cancel_active_publish"
+        assert registry._signals == {}
+
+    asyncio.run(scenario())
 
 
-@patch.object(_rm, "ServiceNode")
-def test_timed_publishes_on_different_topics_run_concurrently(mock_node_cls):
-    """Two timed publishes on different topics must both make progress."""
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        publishers = [MagicMock(), MagicMock()]
-        manager.node.create_publisher.side_effect = publishers
-        topics = ("/stream_a", "/stream_b")
-
-        async def scenario():
-            tasks = {
-                topic: asyncio.create_task(
-                    manager.publish_to_topic(
-                        topic,
-                        "std_msgs/msg/String",
-                        {"data": "x"},
-                        frequency=100.0,
-                        duration=30.0,
-                    )
-                )
-                for topic in topics
-            }
-            # Wait for the condition, not for a fixed time: both loops
-            # registered and both publishers at 5 publishes or more. The
-            # deadline is generous so a loaded host cannot fail the test.
-            deadline = time.monotonic() + 10.0
-            while time.monotonic() < deadline:
-                if set(manager._timed_publish_registry.active_topics()) == set(topics) and all(
-                    publisher.publish.call_count >= 5 for publisher in publishers
-                ):
-                    break
-                await asyncio.sleep(0.005)
-            reached = {
-                "active_topics": sorted(manager._timed_publish_registry.active_topics()),
-                "publish_counts": [publisher.publish.call_count for publisher in publishers],
-            }
-            # Both loops are registered at the same time: neither blocked
-            # the other.
-            assert set(manager._timed_publish_registry.active_topics()) == set(topics), (
-                f"both loops were not registered within 10 s, reached {reached}"
+def test_a_real_uvloop_never_bursts():
+    uvloop = pytest.importorskip("uvloop")
+    for _ in range(5):
+        loop = uvloop.new_event_loop()
+        try:
+            outcome = loop.run_until_complete(
+                tp.run_timed_publish_loop(lambda: None, frequency=100.0, duration=0.3)
             )
-            for publisher in publishers:
-                assert publisher.publish.call_count >= 5, (
-                    f"a timed publish made no progress while another ran, reached {reached}"
-                )
-            for topic in topics:
-                assert manager.cancel_timed_publish(topic)["was_active"] is True
-            for topic in topics:
-                assert (await tasks[topic])["status"] == "stopped"
-
-        asyncio.run(scenario())
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+        finally:
+            loop.close()
+        assert outcome["published_count"] <= 31
 
 
-@patch.object(_rm, "ServiceNode")
-def test_publish_multiple_topics_rejects_over_max_duration(mock_node_cls):
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        ros = ExtendedROS2Manager(base_manager=manager)
-
-        result = asyncio.run(
-            ros.publish_multiple_topics(
-                [
-                    {
-                        "topic_name": "/multi",
-                        "message_type": "std_msgs/msg/String",
-                        "data": {"data": "x"},
-                        "frequency": 10.0,
-                        "duration": 301.0,
-                    }
-                ]
-            )
-        )
-        assert result["/multi"].startswith("Invalid config")
-        assert "300" in result["/multi"]
-        manager.node.create_publisher.assert_not_called()
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+@pytest.mark.parametrize(
+    "frequency,duration,named",
+    [
+        (10.0, 301.0, "300"),
+        (1000.5, 1.0, "1000"),
+        (10.0, 0.0, "Duration"),
+        (0.0, 1.0, "Frequency"),
+        (-1.0, 1.0, "Frequency"),
+        ("10", 1.0, "Frequency"),
+        (True, 1.0, "Frequency"),
+        (float("nan"), 1.0, "Frequency"),
+        (10.0, float("nan"), "Duration"),
+        (10.0, float("inf"), "Duration"),
+        (10.0, "5", "Duration"),
+    ],
+)
+def test_unusable_timing_is_refused(frequency, duration, named):
+    assert named in tp.validate_timed_publish_args(frequency, duration)
 
 
-@patch.object(_rm, "ServiceNode")
-def test_publish_multiple_topics_rejects_over_max_frequency(mock_node_cls):
-    _ensure_rclpy()
-    try:
-        manager = _new_manager(mock_node_cls)
-        ros = ExtendedROS2Manager(base_manager=manager)
+@pytest.mark.parametrize("frequency,duration", [(1000.0, 300.0), (None, None), (10.0, None), (None, 5.0)])
+def test_timing_within_the_limits_or_a_single_publish_is_accepted(frequency, duration):
+    assert tp.validate_timed_publish_args(frequency, duration) is None
 
-        result = asyncio.run(
-            ros.publish_multiple_topics(
-                [
-                    {
-                        "topic_name": "/multi",
-                        "message_type": "std_msgs/msg/String",
-                        "data": {"data": "x"},
-                        "frequency": 1_000_000.0,
-                        "duration": 2.0,
-                    }
-                ]
-            )
-        )
-        assert result["/multi"].startswith("Invalid config")
-        assert "frequency" in result["/multi"].lower()
-        manager.node.create_publisher.assert_not_called()
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+
+@pytest.mark.parametrize("frequency,duration", [(10.0, 301.0), (1_000_000.0, 0.5)], ids=["too_long", "too_fast"])
+def test_both_publish_tools_refuse_a_request_over_a_limit(manager, monkeypatch, frequency, duration):
+    create = MagicMock()
+    monkeypatch.setattr(manager.node, "create_publisher", create)
+    config = {"topic_name": "/limits", "message_type": "std_msgs/msg/String", "data": {"data": "x"}}
+    timing = {"frequency": frequency, "duration": duration}
+
+    async def both():
+        one = await manager.publish_to_topic(**config, **timing)
+        several = await ExtendedROS2Manager(manager).publish_multiple_topics([{**config, **timing}])
+        return one, several
+
+    one, several = asyncio.run(asyncio.wait_for(both(), 5.0))
+    assert "must be at most" in one["error"]
+    assert several["/limits"].startswith("Invalid config")
+    create.assert_not_called()
+
+
+def test_both_publish_tools_advertise_the_duration_limit():
+    one = ROS2TopicPublish().get_tool_description().inputSchema["properties"]
+    several = PublishMultipleTopicsTool().get_tool_description().inputSchema["properties"]["topics"]["items"]
+    assert one["duration"]["maximum"] == several["properties"]["duration"]["maximum"] == 300.0
+
+
+def test_a_stop_completes_while_every_worker_is_blocked():
+    """A publish runs on the event loop, everything that blocks runs in a worker."""
+    release = threading.Event()
+
+    class Publish(ToolHandler):
+        async def run_tool_async(self, args):
+            return ["stopped"]
+
+    class Blocking(ToolHandler):
+        def run_tool(self, args):
+            release.wait(6.0)
+            return ["done"]
+
+    async def scenario():
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(max_workers=2))
+        blocked = [asyncio.create_task(execute_tool_handler(Blocking("b"), {})) for _ in range(3)]
+        try:
+            await asyncio.sleep(0)  # they take the workers first
+            assert await asyncio.wait_for(execute_tool_handler(Publish("p"), {}), 3.0) == ["stopped"]
+            assert not any(task.done() for task in blocked), "a blocking tool held up the event loop"
+        finally:
+            release.set()
+        assert await asyncio.wait_for(asyncio.gather(*blocked), 10.0) == [["done"]] * 3
+
+    asyncio.run(scenario())

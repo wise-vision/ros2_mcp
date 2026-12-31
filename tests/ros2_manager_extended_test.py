@@ -575,3 +575,10 @@ def test_get_single_bev_rejects_non_positive_max_pixels():
             raise AssertionError("expected ValueError")
     finally:
         rclpy.shutdown()
+
+
+def test_publish_multiple_topics_takes_the_default_for_a_frequency_of_none(manager):
+    config = {"topic_name": "/defaults", "message_type": "std_msgs/msg/String", "data": {"data": "x"},
+              "frequency": None, "duration": 0.1}
+    result = asyncio.run(asyncio.wait_for(ExtendedROS2Manager(manager).publish_multiple_topics([config]), 5.0))
+    assert result == {"/defaults": "Publishing started"}
