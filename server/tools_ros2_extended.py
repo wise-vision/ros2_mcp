@@ -15,8 +15,6 @@ from mcp.types import (
     Tool,
     TextContent,
     ImageContent,
-    EmbeddedResource,
-    LoggingLevel,
 )
 
 import json

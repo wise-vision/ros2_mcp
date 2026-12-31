@@ -11,7 +11,6 @@ import os
 import sys
 import rclpy
 import argparse
-import asyncio
 from .server import app, configure_tools, is_read_only, read_only_requested
 from .transport import TransportMixin
 

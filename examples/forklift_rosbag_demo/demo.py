@@ -28,7 +28,6 @@ bag except the default topic name (override with --topic).
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 

@@ -19,7 +19,6 @@ import pathlib
 import re
 import subprocess
 import sys
-import tempfile
 from typing import Any, Callable, Mapping
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -253,25 +252,23 @@ def _strip_provenance(name: str, text: str) -> str:
 
 def check(out_dir: pathlib.Path, rendered: dict[str, str], strict_provenance: bool) -> int:
     drift = False
-    with tempfile.TemporaryDirectory() as td:
-        for name, fresh in rendered.items():
-            (pathlib.Path(td) / name).write_text(fresh, encoding="utf-8")
-            path = out_dir / name
-            committed = path.read_text(encoding="utf-8") if path.exists() else ""
-            a, b = committed, fresh
-            if not strict_provenance:
-                a, b = _strip_provenance(name, a), _strip_provenance(name, b)
-            if a != b:
-                drift = True
-                sys.stdout.writelines(
-                    difflib.unified_diff(
-                        a.splitlines(keepends=True),
-                        b.splitlines(keepends=True),
-                        fromfile=f"a/{name} (committed)",
-                        tofile=f"b/{name} (regenerated)",
-                    )
+    for name, fresh in rendered.items():
+        path = out_dir / name
+        committed = path.read_text(encoding="utf-8") if path.exists() else ""
+        a, b = committed, fresh
+        if not strict_provenance:
+            a, b = _strip_provenance(name, a), _strip_provenance(name, b)
+        if a != b:
+            drift = True
+            sys.stdout.writelines(
+                difflib.unified_diff(
+                    a.splitlines(keepends=True),
+                    b.splitlines(keepends=True),
+                    fromfile=f"a/{name} (committed)",
+                    tofile=f"b/{name} (regenerated)",
                 )
-                sys.stdout.write("\n")
+            )
+            sys.stdout.write("\n")
     if drift:
         print(
             "DRIFT: committed tool docs differ from the registry. Regenerate with "

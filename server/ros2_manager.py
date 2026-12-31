@@ -37,14 +37,10 @@ import base64
 import io
 import time
 import uuid
-from builtin_interfaces.msg import Time, Duration
-from std_msgs.msg import Header
-from sensor_msgs.msg import Image, CompressedImage
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.parameter import Parameter
 from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSPresetProfiles
-from rclpy.qos import QoSReliabilityPolicy
 from rclpy.action import ActionClient
 from unique_identifier_msgs.msg import UUID
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
@@ -67,7 +63,6 @@ except ImportError:  # rclpy 11.1 (Rolling) dropped the function for a Node meth
         return node.get_action_names_and_types()
 
 
-QOS_DEPTH = 1_000
 SUBCRIPTION_DURATION_TIME = 5.0
 SERVICE_CALL_TIMEOUT_SEC = 30.0
 GOAL_RESPONSE_TIMEOUT_SEC = 10.0

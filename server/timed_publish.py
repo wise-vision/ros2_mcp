@@ -211,7 +211,6 @@ async def run_registered_timed_publish(
     frequency: float,
     duration: float,
     context_ok: Callable[[], bool] | None = None,
-    sleep: Callable[[float], Awaitable[None]] | None = None,
     signal: StopSignal | None = None,
 ) -> dict:
     """Pass signal from registry.begin when starting in a new task so stops arriving first are not missed."""
@@ -223,7 +222,6 @@ async def run_registered_timed_publish(
             frequency=frequency,
             duration=duration,
             context_ok=context_ok,
-            sleep=sleep,
             stop_signal=signal,
         )
     finally:

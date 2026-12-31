@@ -8,13 +8,11 @@
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 from collections.abc import Sequence
-from typing import Optional
 from mcp.types import (
     Tool,
     TextContent,
     ImageContent,
     EmbeddedResource,
-    LoggingLevel,
 )
 
 import importlib.util

@@ -26,7 +26,6 @@ import io
 from nav_msgs.msg import OccupancyGrid
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import QoSDurabilityPolicy, QoSPresetProfiles, QoSReliabilityPolicy
 from rosidl_runtime_py.set_message import set_message_fields
 import math
 from sensor_msgs.msg import PointCloud2, PointField
