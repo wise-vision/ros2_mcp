@@ -323,7 +323,7 @@ def test_a_hung_service_call_does_not_hold_up_a_cancel(manager, serve, silent, m
 
     monkeypatch.setattr(Client, "call_async", recording)
     hung = threading.Thread(
-        target=lambda: manager.call_service("/hangs", TRIGGER, {}, timeout_sec=8.0), daemon=True
+        target=lambda: manager.call_service("/hangs", TRIGGER, {}, timeout_sec=6.0), daemon=True
     )
     hung.start()
     try:
