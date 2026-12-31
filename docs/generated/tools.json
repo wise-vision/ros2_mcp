@@ -2,8 +2,8 @@
   "provenance": {
     "release": "2612",
     "package_version": "2612",
-    "git_describe": "2610-176-g4cdbb27",
-    "source_sha": "4cdbb27781073d759015f8a613f006fec4174ac9"
+    "git_describe": "2610-190-gf87a888",
+    "source_sha": "f87a8882a08f374d90e2f8ab4f89128f8581404f"
   },
   "tools": [
     {
