@@ -88,7 +88,7 @@ Images include common message stacks (Nav2, MAVROS, MoveIt, ros2_control, vision
 | `:jazzy-2612`, `:jazzy-2612.1` | That exact release | Never (immutable) | Reproducible setups: catalogs, CI, staged fleet rollouts |
 | `:jazzy-main` | Latest `main` branch | Every merge to `main` | Testing unreleased fixes |
 | `:latest` | Newest LTS (`:lyrical`) | Whenever `:lyrical` moves | Quick tries when distro does not matter |
-| `:rolling` | Latest release on Rolling | Each release and weekly (best-effort) | Rolling users (no frozen release tags) |
+| `:rolling` | Latest release on Rolling | Each release and weekly (best-effort) | Rolling users |
 
 Every tag is multi-arch (`amd64` + `arm64`; `-amd64` / `-arm64` tags exist for every tag except `:latest`). Releases use `YYMM` (or `YYMM.N` for same-month releases). For a bit-for-bit pin, use the digest (`wisevision/ros2_mcp@sha256:…`).
 

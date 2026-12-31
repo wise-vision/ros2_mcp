@@ -23,8 +23,8 @@ coproc server { docker run -i --name "$id-server" --read-only --tmpfs /tmp --tmp
 send() { echo "{\"jsonrpc\":\"2.0\",$1}" >&"${server[1]}"; }
 send '"id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"smoke","version":"0"}}'
 send '"method":"notifications/initialized"'
-while [ $SECONDS -lt 120 ] && read -r -t 60 reply <&"${server[0]}"; do
-  case $reply in *"hello_$id"*) echo "$image receives messages with $rmw"; exit 0 ;; esac
+while [ $SECONDS -lt 180 ] && read -r -t $((180 - SECONDS)) reply <&"${server[0]}"; do
+  case $reply in *"hello_$id"*'"isError":false'*) echo "$image receives messages with $rmw"; exit 0 ;; esac
   sleep 1 # not discovered yet: ask again
   send '"id":2,"method":"tools/call","params":{"name":"ros2_topic_subscribe","arguments":{"topic_name":"/'"$id"'","message_limit":1,"duration":5}}'
 done

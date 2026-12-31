@@ -37,13 +37,11 @@ jobs:
 
     - name: Drift check
       env:
-        REF: ${{ github.ref }}
+        STRICT: ${{ startsWith(github.ref, 'refs/tags/') && '--strict-provenance' || '' }}
       run: |
         # shellcheck disable=SC1091
         . /opt/ros/jazzy/setup.sh
-        args=(--check)
-        case "$REF" in refs/tags/*) args+=(--strict-provenance) ;; esac
-        uv run --python /usr/bin/python3 python scripts/gen_tool_docs.py "${args[@]}"
+        uv run --no-sync python scripts/gen_tool_docs.py --check ${STRICT:+"$STRICT"}
 
     - name: Release stamp (tag + SHA for the docs site)
       if: startsWith(github.ref, 'refs/tags/')

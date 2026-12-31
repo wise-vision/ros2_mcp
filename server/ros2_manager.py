@@ -274,7 +274,10 @@ def receive_topics(executor, receivers: list[TopicReceiver]) -> None:
 
 @contextlib.contextmanager
 def _private_node(server_node):
-    """Per-call node+executor: avoids spinning server_node (rclpy deadlock on destroy) and applies remappings once via _resolve."""
+    """A node and executor for one call: spinning server_node here can deadlock rclpy.
+
+    Resolve names on server_node first: Humble's ActionClient ignores remappings that newer distros apply.
+    """
     node = Node(
         f"mcp_call_{uuid.uuid4().hex[:12]}",
         context=server_node.context,

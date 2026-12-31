@@ -1,5 +1,7 @@
 # Installation guide
 
+The examples use the image for ROS 2 Jazzy. Replace `jazzy` with `humble` or `lyrical` to match your robot.
+
 ## Configure Visual Studio Code Copilot
 
 This tutorial will guide you through the process of configuring Visual Studio Code Copilot, an AI-powered code completion tool for developers. Copilot integrates seamlessly with VS Code to provide intelligent code suggestions, accelerate development, and improve productivity across multiple programming languages.
@@ -21,7 +23,7 @@ Before you begin, ensure you have the following:
 
 ![Choose docker](../docs/assets/vscode_add_mcp_2.png)
 
-4. Enter the name of the image `mcp/ros2`
+4. Enter the name of the image `wisevision/ros2_mcp:jazzy`
 
 ![Enter image name](../docs/assets/vscode_add_mcp_3.png)
 
@@ -51,7 +53,7 @@ Before you begin, ensure you have the following:
       "run",
       "-i",
       "--rm",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -69,7 +71,7 @@ To use custom messages [create folder](#add-custom-messages) and paste it into c
       "-i",
       "--rm",
       "-v", "~/mcp_custom_messages:/app/custom_msgs",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -87,7 +89,7 @@ To use custom prompts:
       "-i",
       "--rm",
       "-e", "MCP_CUSTOM_PROMPTS=true",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -107,7 +109,7 @@ To use custom prompts from local folder:
       "-e", "MCP_CUSTOM_PROMPTS=true",
       "-e", "MCP_PROMPTS_LOCAL=true",
       "-v", "<path_to_folder>/ros2_mcp_prompts:/app/ros2_mcp_prompts",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -137,7 +139,7 @@ Install by cloning the repository and building the package.
 ```bash
 git clone https://github.com/wise-vision/ros2_mcp.git
 cd ros2_mcp
-docker build -t wisevision/ros2_mcp:<humble|jazzy|lyrical> --build-arg ROS_DISTRO=<humble|jazzy|lyrical> .
+docker build -t wisevision/ros2_mcp:jazzy --build-arg ROS_DISTRO=jazzy .
 ```
 
 
@@ -161,7 +163,7 @@ docker build -t wisevision/ros2_mcp:<humble|jazzy|lyrical> --build-arg ROS_DISTR
       "run",
       "-i",
       "--rm",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -179,7 +181,7 @@ To use custom messages [create folder](#add-custom-messages) and paste it into c
       "-i",
       "--rm",
       "-v", "~/mcp_custom_messages:/app/custom_msgs",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -197,7 +199,7 @@ To use custom prompts:
       "-i",
       "--rm",
       "-e", "MCP_CUSTOM_PROMPTS=true",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -217,7 +219,7 @@ To use custom prompts from local folder:
       "-e", "MCP_CUSTOM_PROMPTS=true",
       "-e", "MCP_PROMPTS_LOCAL=true",
       "-v", "<path_to_folder>/ros2_mcp_prompts:/app/ros2_mcp_prompts",
-      "wisevision/ros2_mcp:<humble|jazzy|lyrical>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -234,7 +236,7 @@ After saving you should see indicator that the MCP server is running. You can no
 ```bash
 git clone https://github.com/wise-vision/ros2_mcp.git
 cd ros2_mcp
-docker build -t ros2_mcp:<humble|jazzy|lyrical> --build-arg ROS_DISTRO=<humble|jazzy|lyrical> .
+docker build -t ros2_mcp:jazzy --build-arg ROS_DISTRO=jazzy .
 ```
 
 ---

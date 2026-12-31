@@ -13,7 +13,7 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 
 ### Changed
 - **Breaking:** `:<distro>` Docker tags now track the latest release instead of `main` (use `:<distro>-main` for unreleased code); `server.json` pins `:jazzy-2612`.
-- **Breaking:** Docker images no longer include `python3-pip`, `build-essential`, `python3-colcon-common-extensions` or `action-tutorials-interfaces`; derived images must install what they need.
+- **Breaking:** Docker images no longer include `pip`, `action-tutorials-interfaces`, the tests or the repository; derived images must install what they need.
 - **Breaking:** Timed publishing (`ros2_topic_publish`, `ros2_publish_multiple_topics`) caps `duration` at 300 s and `frequency` at 1000 Hz.
 - **Breaking (Python API):** `publish_to_topic` and `publish_multiple_topics` are now coroutines.
 - `ros2_get_messages_stored_in_influx_data_base` is only listed when `lora_msgs` is installed (included in the Docker images) and reports the missing package if called without it (#70).
@@ -21,7 +21,7 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 
 ### Fixed
 - Same-host Docker setups now receive Fast DDS messages (`FASTDDS_BUILTIN_TRANSPORTS=UDPv4`).
-- Timed publishes no longer block other tool calls (#77), never burst faster than requested, and return `status: "stopped"` with `stopped_by` when superseded or cancelled (`cancel_active_publish` also stops multi-topic publishes cleanly).
+- Timed publishes no longer block other tool calls (#77), do not send a burst after a delay, and return `status: "stopped"` with `stopped_by` when superseded or cancelled (`cancel_active_publish` also stops multi-topic publishes cleanly).
 - Single publishes wait for reliable-subscriber acknowledgement (up to 5 s) and allow a short settle window for best-effort subscribers so early or stop messages are not lost.
 - Subscribe tools reject negative or infinite durations, match late-joining publishers' QoS, and work reliably on Humble.
 - `ros2_service_call` handles relative and remapped names, times out instead of hanging forever, and returns clear errors for unknown services or types.
@@ -30,7 +30,7 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 - ROS 2 Viewer App exposes `ui_only` metadata, plots streamed fields, restarts or stops streams cleanly when switching views or clicking Stop, and closes sessions when closed.
 
 ### Security
-- SSE transport now enforces `Host` and `Origin` checks (honoring `--allowed-host` / `ROS2_MCP_ALLOWED_HOSTS`), disables Starlette debug tracebacks, and warns on non-loopback binds.
+- SSE transport now checks `Host` and `Origin` on localhost, and elsewhere when `--allowed-host` / `ROS2_MCP_ALLOWED_HOSTS` is set, disables Starlette debug tracebacks, and warns on non-loopback binds.
 - ROS 2 Viewer App escapes inline config markup (`<`, `>`, `&`), scopes saved config per MCP session, and accepts tool replies only from its host window.
 - `sensor_msgs/CompressedImage` decoding is restricted to JPEG and PNG.
 - Updated dependencies with known vulnerabilities (`mcp>=1.30.0`, `certifi`, `pillow`; Humble stays on Pillow 12.3, the last one for Python 3.10).

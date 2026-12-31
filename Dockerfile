@@ -67,11 +67,11 @@ COPY --from=msgs_build /root/wisevision_ws/install /root/wisevision_ws/install
 WORKDIR /app
 # --system-site-packages exposes ROS Debian deps (e.g. empy on Lyrical+).
 COPY pyproject.toml uv.lock README.md /app/
-RUN uv venv --system-site-packages && uv sync --locked --extra custom-prompts --no-install-project
+RUN uv venv --system-site-packages && uv sync --locked --no-dev --extra custom-prompts --no-install-project
 
 COPY . /app
 COPY --from=ui_build /ui/index.html /app/server/ui/ros2_viewer_app/index.html
-RUN uv sync --locked --extra custom-prompts
+RUN uv sync --locked --no-dev --extra custom-prompts
 
 EXPOSE 8123
 ENTRYPOINT []
