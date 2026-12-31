@@ -39,17 +39,20 @@ jobs:
           fail() { echo "::error::$1"; exit 1; }
           case "$GITHUB_EVENT_NAME:$GITHUB_REF_TYPE" in
             push:branch) suffixes=-main ;;
-            schedule:*) ref=$newest suffixes=. ;;
+            schedule:*) ref=$newest suffixes=. want=200 ;;
             push:tag)
-              ref=$GITHUB_REF_NAME suffixes=-$ref
+              ref=$GITHUB_REF_NAME suffixes=-$ref want=404
               git merge-base --is-ancestor HEAD origin/main || fail "$ref is not on main"
-              status=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$REPO/tags/jazzy-$ref")
-              [ "$status" = 404 ] || fail "$ref is already published, or Docker Hub cannot tell (HTTP $status)"
               [ "$ref" != "$newest" ] || suffixes="$suffixes ."
               ;;
           esac
           if [ "$ref" != "$GITHUB_SHA" ]; then
-            git show "$ref:pyproject.toml" | grep -qx "version = \"$ref\"" || fail "$ref is not the version in its pyproject.toml"
+            git show "$ref:pyproject.toml" | grep -Fqx "version = \"$ref\"" || fail "$ref is not the version in its pyproject.toml"
+            # A release must not be on Docker Hub yet; the weekly rebuild needs one that is.
+            for distro in humble jazzy lyrical; do
+              status=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$REPO/tags/$distro-$ref") || true
+              [ "$status" = "$want" ] || fail "$distro-$ref: Docker Hub says HTTP $status, expected $want"
+            done
           fi
           echo "ref=$ref" >> "$GITHUB_OUTPUT"
           echo "suffixes=$suffixes" >> "$GITHUB_OUTPUT"
