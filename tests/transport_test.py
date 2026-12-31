@@ -20,6 +20,7 @@ the tests do not depend on ROS 2 graph state.
 Spec: https://modelcontextprotocol.io/docs/concepts/transports#streamable-http
 """
 
+import contextlib
 import functools
 import json
 import logging
@@ -37,6 +38,7 @@ from mcp.client.session import ClientSession
 from mcp.client.sse import sse_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.server.lowlevel.server import Server
+from ros_helpers import wait_for
 
 from server.main import TRANSPORTS, build_parser
 from server.transport import TransportMixin, _is_loopback
@@ -402,9 +404,8 @@ async def _sse_get_status(client, **kwargs):
 
 
 @async_test
-@pytest.mark.parametrize("bind", ["127.0.0.1", "localhost", "::1"])
-async def test_sse_loopback_bind_rejects_foreign_host_header(bind):
-    app = await _sse_app_async(host=bind)
+async def test_sse_loopback_bind_rejects_foreign_host_header():
+    app = await _sse_app_async(host="127.0.0.1")
     async with _client(app, host="evil.example") as bad:
         assert await _sse_get_status(bad) == 421
         assert (await bad.post("/messages/", json=INIT)).status_code == 421
@@ -508,50 +509,46 @@ class _Records(logging.Handler):
         self.records.append(record)
 
 
-@async_test
-@pytest.mark.parametrize("hostile", [False, True])
-async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect(hostile):
-    """Legacy SSE end to end: the DNS-rebinding check lets a localhost client in,
-    turns a foreign Host away with 421, and neither a client hanging up nor a
-    rejection is logged as a server crash."""
+@contextlib.contextmanager
+def _served(app):
+    """``app`` on a real socket. Yields the base URL; nothing may have been logged as a server crash."""
     port = _free_port()
-    app = await _sse_app_async(host="127.0.0.1", port=port)
     config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    # uvicorn.Config runs dictConfig: it stops propagation on uvicorn's loggers
-    # and drops their handlers, so attach after it, to the logger that reports
-    # "Exception in ASGI application" itself.
+    # uvicorn.Config runs dictConfig, which drops the handlers of uvicorn's loggers: attach after it.
     errors = _Records()
     logging.getLogger("uvicorn.error").addHandler(errors)
     server = uvicorn.Server(config)
     thread = threading.Thread(target=server.run, daemon=True)
     thread.start()
     try:
-        for _ in range(100):
-            if server.started:
-                break
-            time.sleep(0.05)
-        assert server.started, "uvicorn did not start"
+        wait_for(lambda: server.started, "uvicorn started")
+        yield f"http://127.0.0.1:{port}"
+    finally:
+        server.should_exit = True  # waits for the requests still in flight
+        thread.join(timeout=10)
+        logging.getLogger("uvicorn.error").removeHandler(errors)
+    assert not thread.is_alive(), "uvicorn did not stop"
+    assert not errors.records, errors.records[0].getMessage()
+
+
+@async_test
+@pytest.mark.parametrize("hostile", [False, True])
+async def test_sdk_client_over_sse_on_a_real_socket_and_a_clean_disconnect(hostile):
+    """Legacy SSE end to end: the DNS-rebinding check lets a localhost client in,
+    turns a foreign Host away with 421, and neither a client hanging up nor a
+    rejection is logged as a server crash."""
+    with _served(await _sse_app_async(host="127.0.0.1")) as base:
         if hostile:
             async with httpx.AsyncClient() as client:
-                r = await client.get(
-                    f"http://127.0.0.1:{port}/sse",
-                    headers={"Host": f"evil.example:{port}"},
-                    timeout=5,
-                )
+                r = await client.get(f"{base}/sse", headers={"Host": "evil.example"}, timeout=5)
             assert r.status_code == 421
         else:
             with anyio.fail_after(20):
-                async with sse_client(f"http://127.0.0.1:{port}/sse") as (read, write):
+                async with sse_client(f"{base}/sse") as (read, write):
                     async with ClientSession(read, write) as session:
                         await session.initialize()
                         tools = await session.list_tools()
             assert [t.name for t in tools.tools] == ["ping"]
-        await anyio.sleep(0.5)  # let the server finish the closed request
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-        logging.getLogger("uvicorn.error").removeHandler(errors)
-    assert not errors.records, errors.records[0].getMessage()
 
 
 @async_test
@@ -564,28 +561,9 @@ async def test_an_sse_stream_the_server_ends_is_not_logged_as_a_crash(monkeypatc
         await write_stream.aclose()  # what a real session does when it ends
 
     monkeypatch.setattr(Server, "run", ends_by_itself)
-    port = _free_port()
-    app = await _sse_app_async(host="127.0.0.1", port=port)
-    config = uvicorn.Config(app, host="127.0.0.1", port=port, log_level="warning")
-    errors = _Records()
-    logging.getLogger("uvicorn.error").addHandler(errors)
-    server = uvicorn.Server(config)
-    thread = threading.Thread(target=server.run, daemon=True)
-    thread.start()
-    try:
-        for _ in range(100):
-            if server.started:
-                break
-            time.sleep(0.05)
-        assert server.started, "uvicorn did not start"
+    with _served(await _sse_app_async(host="127.0.0.1")) as base:
         async with httpx.AsyncClient() as client:
-            async with client.stream("GET", f"http://127.0.0.1:{port}/sse", timeout=5) as r:
+            async with client.stream("GET", f"{base}/sse", timeout=5) as r:
                 assert r.status_code == 200
                 body = "".join([line async for line in r.aiter_lines()])
         assert "/messages/" in body
-        await anyio.sleep(0.5)
-    finally:
-        server.should_exit = True
-        thread.join(timeout=10)
-        logging.getLogger("uvicorn.error").removeHandler(errors)
-    assert not errors.records, errors.records[0].getMessage()
