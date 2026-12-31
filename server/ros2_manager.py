@@ -49,7 +49,7 @@ from rclpy.action import ActionClient
 from unique_identifier_msgs.msg import UUID
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
-from .image_decode import open_compressed_image
+from .image_decode import IMAGE_MSG_TYPES, decode_image_messages, open_compressed_image
 from .timed_publish import (
     PUBLISH_ACK_TIMEOUT_SEC,
     wait_until_acknowledged,
@@ -1217,64 +1217,8 @@ class _MCPStreamSession:
                 **receiver.discovery_info(),
             }
 
-        if msg_type == "sensor_msgs/msg/Image":
-            images = []
-            for ros_msg in received:
-                if ros_msg.encoding not in ("rgb8", "bgr8", "rgba8"):
-                    images.append({"error": f"Unsupported encoding: {ros_msg.encoding}"})
-                    continue
-
-                try:
-                    if ros_msg.encoding == "rgba8":
-                        img_array = np.frombuffer(ros_msg.data, dtype=np.uint8).reshape(
-                            (ros_msg.height, ros_msg.width, 4)
-                        )
-                        pil_img = PILImage.fromarray(img_array, mode="RGBA")
-                    else:
-                        img_array = np.frombuffer(ros_msg.data, dtype=np.uint8).reshape(
-                            (ros_msg.height, ros_msg.width, 3)
-                        )
-                        if ros_msg.encoding == "bgr8":
-                            img_array = img_array[..., ::-1]
-                        pil_img = PILImage.fromarray(img_array, mode="RGB")
-
-                    buffer = io.BytesIO()
-                    pil_img.save(buffer, format="PNG")
-                    image_bytes = buffer.getvalue()
-
-                    images.append({
-                        "type": "image",
-                        "data": base64.b64encode(image_bytes).decode("utf-8"),
-                        "mimeType": "image/png"
-                    })
-                except Exception as e:
-                        images.append({"error": f"Failed to process image: {str(e)}"})
-        
-            result["messages"] = images
-        elif msg_type == "sensor_msgs/msg/CompressedImage":
-            images = []
-            for ros_msg in received:
-                try:
-                    pil_img = open_compressed_image(ros_msg.data)
-                    if pil_img.mode not in ("RGB", "RGBA"):
-                        pil_img = pil_img.convert("RGB")
-
-                    buffer = io.BytesIO()
-                    pil_img.save(buffer, format="PNG")
-                    image_bytes = buffer.getvalue()
-
-                    images.append(
-                        {
-                            "type": "image",
-                            "data": base64.b64encode(image_bytes).decode("utf-8"),
-                            "mimeType": "image/png",
-                        }
-                    )
-                except Exception as e:
-                    images.append(
-                        {"error": f"Failed to process compressed image: {str(e)}"}
-                    )
-            result["messages"] = images
+        if msg_type in IMAGE_MSG_TYPES:
+            result["messages"] = decode_image_messages(msg_type, received)
         else:
             result["messages"] = [self.serialize_msg(msg) for msg in received]
         return result
