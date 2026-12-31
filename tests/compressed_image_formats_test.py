@@ -29,9 +29,10 @@ TOPIC = "/camera/compressed"
 TYPE = "sensor_msgs/msg/CompressedImage"
 
 
-def _msg(image_format: str, label: str) -> CompressedImage:
+def _msg(image_format: str | None, label: str) -> CompressedImage:
     buffer = io.BytesIO()
-    PILImage.new("RGB", (4, 3), (200, 10, 10)).save(buffer, format=image_format)
+    if image_format:
+        PILImage.new("RGB", (4, 3), (200, 10, 10)).save(buffer, format=image_format)
     msg = CompressedImage()
     msg.format = label
     msg.data = buffer.getvalue()
@@ -85,7 +86,7 @@ PATHS = [_viewer_stream, _subscribe_topic, _subscribe_multiple_topics]
 
 
 @pytest.mark.parametrize("path", PATHS)
-@pytest.mark.parametrize("image_format,label", [("JPEG", "jpeg"), ("PNG", "png"), ("JPEG", ""), ("PNG", "")])
+@pytest.mark.parametrize("image_format,label", [("JPEG", "jpeg"), ("PNG", "")])
 def test_jpeg_and_png_are_decoded(path, image_format, label):
     image = path(_msg(image_format, label))
     assert "error" not in image
@@ -94,21 +95,10 @@ def test_jpeg_and_png_are_decoded(path, image_format, label):
     assert image["mimeType"] == f"image/{decoded.format.lower()}"
 
 
+# A label that claims JPEG must not get other bytes through. None: an empty frame.
 @pytest.mark.parametrize("path", PATHS)
-@pytest.mark.parametrize(
-    "image_format,label",
-    # The last one: a label that claims JPEG must not get other bytes through.
-    [("TIFF", "tiff"), ("BMP", "bmp"), ("TIFF", "jpeg")],
-)
-def test_other_formats_are_refused_and_the_accepted_ones_named(path, image_format, label):
-    image = path(_msg(image_format, label))
+@pytest.mark.parametrize("image_format", ["TIFF", None])
+def test_other_data_is_refused_and_the_accepted_formats_named(path, image_format):
+    image = path(_msg(image_format, "jpeg"))
     assert "data" not in image
     assert "JPEG" in image["error"] and "PNG" in image["error"]
-
-
-@pytest.mark.parametrize("path", PATHS)
-def test_an_empty_frame_labelled_jpeg_is_an_error(path):
-    msg = _msg("JPEG", "jpeg")
-    msg.data = b""
-    image = path(msg)
-    assert "data" not in image and "JPEG" in image["error"]

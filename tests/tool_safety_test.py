@@ -10,9 +10,8 @@
 #
 """Read-only mode and tool-safety classification.
 
-Every registered tool must be explicitly reviewed and classified as either
-read-only or mutating. A new tool that nobody classified fails
-``test_every_registered_tool_is_classified``.
+Every registered tool must be classified as read-only or mutating: a new one that nobody classified fails
+``test_every_known_tool_is_classified``.
 """
 
 import asyncio
@@ -31,13 +30,6 @@ def _every_dependency_installed(monkeypatch):
     srv.configure_tools(read_only=False)
     yield
     monkeypatch.undo()
-    srv.configure_tools(read_only=False)
-
-
-@pytest.fixture(autouse=True)
-def _restore_full_toolset():
-    """Each test leaves the module-level registry in the default (full) state."""
-    yield
     srv.configure_tools(read_only=False)
 
 
