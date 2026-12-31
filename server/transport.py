@@ -65,16 +65,7 @@ class TransportMixin:
     async def run_sse_async(
         self, sse_path: str = "/sse", message_path: str = "/messages/"
     ) -> None:
-        """Run the legacy HTTP+SSE transport.
-
-        NOTE: SSE transport is deprecated by the MCP spec in favor of
-        Streamable HTTP (see https://modelcontextprotocol.io/docs/concepts/transports#server-sent-events-sse-deprecated).
-        Kept here for backward compatibility with existing SSE clients;
-        prefer "streamable-http" for new integrations.
-        """
         self._warn_if_unauthenticated_bind()
-        # Same DNS-rebinding protection as Streamable HTTP: without it a web page
-        # the operator visits can reach a loopback-bound server and call tools.
         security_settings = self._transport_security()
         sse = SseServerTransport(message_path, security_settings=security_settings)
         security = TransportSecurityMiddleware(security_settings)
@@ -82,16 +73,12 @@ class TransportMixin:
         mcp_server = self._mcp_server
 
         class _SSEApp:
-            """A plain ASGI app, like _StreamableHTTPApp: the event stream is the whole
-            response. A Starlette request/response endpoint would have to return
-            something after it, and that is logged as a crash."""
+            """Plain ASGI app: a Starlette endpoint would log a crash after the stream ends."""
 
             async def __call__(
                 self, scope: Scope, receive: Receive, send: Send
             ) -> None:
-                # Reject here, before the stream starts: connect_sse would send the
-                # same 4xx and then raise, which the server logs as a crash. The SDK's
-                # own check inside connect_sse stays as a backstop.
+                # Reject before connect_sse, which sends 4xx and raises (logged as a crash).
                 rejection = await security.validate_request(
                     Request(scope, receive), is_post=False
                 )
@@ -105,7 +92,7 @@ class TransportMixin:
                         mcp_server.create_initialization_options(),
                     )
 
-        # debug stays off: Starlette's debug mode returns tracebacks to HTTP callers.
+        # Keep debug off so tracebacks are not returned to HTTP callers.
         app = Starlette(
             routes=[
                 Route(sse_path, endpoint=_SSEApp(), methods=["GET"]),
@@ -133,15 +120,7 @@ class TransportMixin:
             )
 
     def _transport_security(self) -> TransportSecuritySettings | None:
-        """DNS-rebinding protection for the HTTP transports (Streamable HTTP and SSE).
-
-        This server can publish to topics and call services, so a web page the
-        operator visits must not be able to reach a loopback-bound instance by
-        rebinding a DNS name to 127.0.0.1. Explicit ``allowed_hosts`` always
-        enable the check; a loopback bind gets a localhost-only allow-list.
-        Any other bind without an allow-list is left unchecked, because the
-        correct Host values (container name, public DNS name) are unknowable here.
-        """
+        """DNS-rebinding protection: explicit allow-list, else localhost-only on loopback, else off."""
         if self._allowed_hosts:
             hosts = list(self._allowed_hosts)
         elif _is_loopback(self._host):
@@ -162,13 +141,7 @@ class TransportMixin:
         json_response: bool = False,
         stateless: bool = False,
     ) -> Starlette:
-        """Build the ASGI app for the Streamable HTTP transport.
-
-        One endpoint handles POST (client messages), GET (server->client SSE
-        stream) and DELETE (session end), per the MCP spec. It is registered as
-        a ``Route``, not a ``Mount``: a ``Mount`` answers ``POST /mcp`` with a
-        307 redirect to ``/mcp/``, which many MCP clients do not follow.
-        """
+        """Use Route, not Mount: Mount answers POST /mcp with a 307 redirect that MCP clients drop."""
         session_manager = StreamableHTTPSessionManager(
             app=self._mcp_server,
             json_response=json_response,
@@ -199,10 +172,6 @@ class TransportMixin:
         json_response: bool = False,
         stateless: bool = False,
     ) -> None:
-        """Run the Streamable HTTP transport (the MCP spec's SSE replacement).
-
-        See https://modelcontextprotocol.io/docs/concepts/transports#streamable-http.
-        """
         self._warn_if_unauthenticated_bind()
         app = self.build_streamable_http_app(
             path=path, json_response=json_response, stateless=stateless

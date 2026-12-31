@@ -69,10 +69,9 @@ except ImportError:  # rclpy 11.1 (Rolling) dropped the function for a Node meth
 
 QOS_DEPTH = 1_000
 SUBCRIPTION_DURATION_TIME = 5.0
-# How long call_service waits for the reply, and send_action_goal for the goal response.
 SERVICE_CALL_TIMEOUT_SEC = 30.0
 GOAL_RESPONSE_TIMEOUT_SEC = 10.0
-# Longest wait handed to rclpy: its nanosecond clock overflows at about 9.2e9 s.
+# rclpy's nanosecond clock overflows at ~9.2e9 s.
 _MAX_SPIN_TIMEOUT_SEC = 1e9
 GOAL_STATUS = {
     -1: "NOT_ACCEPTED",
@@ -123,7 +122,6 @@ def _is_container_environment() -> bool:
         if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
             return True
 
-        # Fallback for container runtimes that don't expose the marker files.
         with open("/proc/1/cgroup", "rt", encoding="utf-8", errors="ignore") as f:
             cgroup = f.read()
         return any(token in cgroup for token in ("docker", "containerd", "kubepods", "podman", "libpod"))
@@ -132,7 +130,6 @@ def _is_container_environment() -> bool:
 
 
 def _is_positive_finite(value) -> bool:
-    """Whether ``value`` is a number (not a bool) greater than 0 and below infinity."""
     return isinstance(value, numbers.Real) and not isinstance(value, bool) and 0 < value < math.inf
 
 
@@ -143,8 +140,7 @@ def _duration_error(name: str, value) -> str | None:
 
 
 def _fresh_default_qos() -> QoSProfile:
-    """A copy of SYSTEM_DEFAULT that the caller may change: the preset itself is
-    one object shared by the whole process."""
+    """Copy of SYSTEM_DEFAULT: the preset itself is a process-wide singleton."""
     base = QoSPresetProfiles.SYSTEM_DEFAULT.value
     return QoSProfile(
         depth=base.depth,
@@ -159,17 +155,12 @@ def _fresh_default_qos() -> QoSProfile:
     )
 
 
-# A best-effort message is sent only once. A new publisher needs a moment to connect, and one that is destroyed right
-# after publishing can take the message with it: without a pause on both sides, 11 to 19 % got lost.
+# Best-effort publishers need time to connect before publishing and to flush before destroy.
 BEST_EFFORT_PAUSE_SEC = 0.1
 
 
 async def _wait_for_acknowledgment(pub) -> bool:
-    """Whether every matched reliable subscription acknowledged what ``pub``
-    published within ``PUBLISH_ACK_TIMEOUT_SEC``, checked without blocking the
-    event loop. With no subscriber, or only best-effort ones, this is true at
-    once. A check that raises counts as not acknowledged: the message is
-    already out, so it must not turn into an error."""
+    """Wait without blocking for reliable subscribers to ack; exceptions return False (message is already sent)."""
 
     def acknowledged() -> bool:
         return bool(pub.wait_for_all_acked(RclpyDuration(seconds=0)))
@@ -180,13 +171,11 @@ async def _wait_for_acknowledgment(pub) -> bool:
         return False
 
 
-# Without Subscription.get_publisher_count (Humble): time to connect once a publisher is visible.
+# Humble lacks Subscription.get_publisher_count; settle once a publisher appears.
 _SUBSCRIBE_SETTLE_SEC = 1.0
 
 
 class TopicReceiver:
-    """One new subscription: connect it within the discovery limit, then receive for the window."""
-
     def __init__(self, get_qos, node, msg_class, topic_name, duration, message_limit):
         self._get_qos = get_qos
         self._node = node
@@ -214,7 +203,6 @@ class TopicReceiver:
             return False
 
     def _subscribe(self) -> None:
-        """(Re-)create the subscription if the QoS the publishers call for has changed."""
         qos = self._get_qos(self._node, self._topic_name)
         qos_key = (qos.reliability, qos.durability)
         if qos_key == self._qos_key:
@@ -233,15 +221,13 @@ class TopicReceiver:
                 count_matched() if count_matched is not None else self._node.count_publishers(self._topic_name)
             )
         except RuntimeError:
-            # An unavailable count must not prevent delivery.
+            # Unavailable count must not prevent delivery.
             self.publisher_count = None
 
     def update(self) -> float:
-        """Advance the state. Returns how long the executor may spin before the next update."""
         now = time.monotonic()
         deadline = None
-        # A publisher that appeared after the call started may need a different QoS, also when the
-        # window is already running.
+        # Re-match QoS if a publisher appeared after the call started.
         if self._seen_at is None and not self.received and self._publisher_visible():
             self._seen_at = now
             self._subscribe()
@@ -262,7 +248,7 @@ class TopicReceiver:
             if limit_reached or (deadline is not None and now >= deadline):
                 self.done = True
                 if self.publisher_count == 0:
-                    self._count_publishers()  # one may have appeared in the window
+                    self._count_publishers()
                 self._node.destroy_subscription(self._subscription)
         return deadline - now if deadline is not None else 0.1
 
@@ -279,7 +265,6 @@ class TopicReceiver:
 
 
 def receive_topics(executor, receivers: list[TopicReceiver]) -> None:
-    """Spin until every receiver has finished its own window."""
     while rclpy.ok():
         waits = []
         for receiver in receivers:
@@ -294,15 +279,7 @@ def receive_topics(executor, receivers: list[TopicReceiver]) -> None:
 
 @contextlib.contextmanager
 def _private_node(server_node):
-    """A node with its own executor, for the one call that is running.
-
-    The server's node is never spun and gets no clients or subscriptions. When one of its publishers is
-    destroyed while it spins, rclpy can leave its callback group locked for good, so that every later call
-    times out; and a shared spin makes one slow call hold up all the others, a cancel included.
-
-    It ignores the ROS arguments, so it needs names the server's node has resolved (``_resolve``): remappings must
-    apply exactly once. Action clients apply them from Iron on, but not on Humble, and a goal must never go to
-    another robot than its cancel."""
+    """Per-call node+executor: avoids spinning server_node (rclpy deadlock on destroy) and applies remappings once via _resolve."""
     node = Node(
         f"mcp_call_{uuid.uuid4().hex[:12]}",
         context=server_node.context,
@@ -310,10 +287,8 @@ def _private_node(server_node):
         start_parameter_services=False,
         enable_rosout=False,
         use_global_arguments=False,
-        # The one name rclpy subscribes to by itself, for use_sim_time.
         cli_args=["--ros-args", "-r", "/clock:=" + server_node.resolve_topic_name("/clock")],
         parameter_overrides=[
-            # Nobody asks a node that lives for one call for its types either (Jazzy and later).
             Parameter("start_type_description_service", value=False),
             Parameter("use_sim_time", value=bool(server_node.get_parameter("use_sim_time").value)),
         ],
@@ -324,17 +299,17 @@ def _private_node(server_node):
         executor.add_node(node)
         yield node, executor
     finally:
-        # A failed clean-up must not replace the answer of a call that the robot already got.
+        # Cleanup errors must not mask the result of a call the robot already executed.
         if executor is not None:
             with contextlib.suppress(Exception):
                 executor.shutdown()
         with contextlib.suppress(Exception):
-            node.destroy_node()  # its clients and subscriptions go with it
+            node.destroy_node()
 
 
 @contextlib.contextmanager
 def _action_client(node, action_cls, action_name):
-    """An action client that is destroyed afterwards: ``destroy_node`` does not do that."""
+    """Destroy the action client explicitly: destroy_node does not."""
     client = ActionClient(node, action_cls, action_name)
     try:
         yield client
@@ -344,12 +319,11 @@ def _action_client(node, action_cls, action_name):
 
 
 def _resolve(server_node, name: str) -> str:
-    """The absolute name of a service or action, with the server's namespace and remappings applied."""
     return server_node.resolve_service_name(name)
 
 
 def _action_entity(server_node, action_name: str, entity: str) -> str:
-    """The name of one of an action's services or topics. Remappings are for the action's name, not for this one."""
+    # Remappings target the action name, not the /_action/<entity> suffix.
     return _resolve(server_node, action_name.rstrip("/")) + "/_action/" + entity
 
 
@@ -357,8 +331,7 @@ _type_support_lock = threading.Lock()
 
 
 def _load_type_support(interface) -> None:
-    """Load the C type support of a generated class in one go. Generated code does it on first use and marks the
-    outer class as loaded before its parts are, which a second thread then finds half loaded."""
+    """Serialize C type-support import: generated code marks outer class loaded before nested types."""
     metaclass = type(interface)
     with _type_support_lock:
         if getattr(metaclass, "_TYPE_SUPPORT", True) is None:
@@ -393,7 +366,6 @@ class ROS2Manager:
         return None
 
     def _new_session_id(self) -> str:
-        # Short, URL-safe session id for use by UI clients.
         return secrets.token_urlsafe(10)
 
     def _load_msg_class(self, msg_type: str):
@@ -417,7 +389,7 @@ class ROS2Manager:
         jpeg_quality: int,
     ) -> dict:
         if msg_type == "sensor_msgs/msg/CompressedImage":
-            # Always decoded, whatever the format label says: the label is the publisher's claim.
+            # Always decode bytes via Pillow allow-list; never trust msg.format.
             try:
                 pil_img = open_compressed_image(msg.data)
                 if pil_img.mode not in ("RGB", "RGBA", "L"):
@@ -487,7 +459,6 @@ class ROS2Manager:
             off_y = int(fields["y"].offset)
             off_z = int(fields["z"].offset)
 
-            # Check for color fields (rgb packed float, rgba, or separate r/g/b)
             has_rgb_packed = "rgb" in fields
             has_rgba_packed = "rgba" in fields
             has_rgb_separate = all(c in fields for c in ("r", "g", "b"))
@@ -526,7 +497,6 @@ class ROS2Manager:
             has_colors = has_rgb_packed or has_rgba_packed or has_rgb_separate
             unpack = struct.unpack_from
 
-            # First pass: collect positions and intensities
             for i in range(0, n, stride):
                 base = i * step
                 try:
@@ -539,25 +509,21 @@ class ROS2Manager:
                     continue
                 out_pos.extend((float(x), float(y), float(z)))
 
-                # Extract color or intensity
                 if has_colors:
                     try:
                         if off_rgb is not None:
-                            # RGB packed as float (reinterpret as uint32)
                             rgb_float = unpack(endian + "f", data_bytes, base + off_rgb)[0]
                             rgb_int = struct.unpack("I", struct.pack("f", rgb_float))[0]
                             r = ((rgb_int >> 16) & 0xFF) / 255.0
                             g = ((rgb_int >> 8) & 0xFF) / 255.0
                             b = (rgb_int & 0xFF) / 255.0
                         elif off_rgba is not None:
-                            # RGBA packed as float (reinterpret as uint32)
                             rgba_float = unpack(endian + "f", data_bytes, base + off_rgba)[0]
                             rgba_int = struct.unpack("I", struct.pack("f", rgba_float))[0]
                             r = ((rgba_int >> 16) & 0xFF) / 255.0
                             g = ((rgba_int >> 8) & 0xFF) / 255.0
                             b = (rgba_int & 0xFF) / 255.0
                         elif off_r is not None:
-                            # Separate r/g/b fields (usually uint8)
                             r = unpack("B", data_bytes, base + off_r)[0] / 255.0
                             g = unpack("B", data_bytes, base + off_g)[0] / 255.0
                             b = unpack("B", data_bytes, base + off_b)[0] / 255.0
@@ -576,16 +542,13 @@ class ROS2Manager:
                     except Exception:
                         intensities.append(0.0)
 
-            # Convert intensities to colors using a rainbow colormap (like RViz)
             if intensities and not has_colors:
                 min_i = min(intensities) if intensities else 0.0
                 max_i = max(intensities) if intensities else 1.0
                 range_i = max_i - min_i if max_i > min_i else 1.0
 
                 for intensity in intensities:
-                    # Normalize to 0-1
                     t = (intensity - min_i) / range_i
-                    # Rainbow colormap: blue -> cyan -> green -> yellow -> red
                     if t < 0.25:
                         r, g, b = 0.0, t * 4, 1.0
                     elif t < 0.5:
@@ -630,7 +593,6 @@ class ROS2Manager:
             if topic_type != "sensor_msgs/msg/PointCloud2":
                 return {"error": f"Topic '{topic_name}' is '{topic_type}', not a PointCloud2."}
         elif kind == "message":
-            # Allow any topic type for generic message streaming.
             pass
         else:
             return {"error": f"Unknown stream kind: {kind}"}
@@ -647,9 +609,6 @@ class ROS2Manager:
             stream_node = Node(node_name)
         except Exception as e:
             return {"error": f"Failed to create stream node: {e}"}
-        # Some camera publishers (sensor_msgs/Image/CompressedImage) use sensor_data QoS
-        # (best-effort, volatile). In early discovery windows, publisher introspection can
-        # return empty and default QoS may fail to match. Provide an "auto" fallback.
         qos_choice = (qos_preset or "auto").strip().lower()
         if qos_choice == "sensor_data":
             qos = QoSPresetProfiles.SENSOR_DATA.value
@@ -661,8 +620,6 @@ class ROS2Manager:
                 pubs = stream_node.get_publishers_info_by_topic(topic_name)
             except Exception:
                 pubs = []
-            # If discovery hasn't surfaced publishers yet, prefer a RELIABLE default first.
-            # This matches many camera pipelines publishing RELIABLE CompressedImage.
             if not pubs and kind in ("image", "pointcloud"):
                 qos = QoSPresetProfiles.SYSTEM_DEFAULT.value
 
@@ -822,17 +779,7 @@ class ROS2Manager:
         return topics, services
 
     def warm_up_discovery(self) -> dict:
-        """
-        Mitigate DDS discovery timing issues (common in containers) by waiting
-        on the first tool invocation until the ROS graph stabilizes.
-
-        Env vars:
-        - MCP_ROS_DISCOVERY_WARMUP: true/false (default: auto; enabled in containers)
-        - MCP_ROS_DISCOVERY_TIMEOUT_SEC: max wait time (default: 5.0)
-        - MCP_ROS_DISCOVERY_STABLE_SEC: required "no changes" window (default: 1.0)
-        - MCP_ROS_DISCOVERY_POLL_SEC: polling interval (default: 0.1)
-        - MCP_ROS_DISCOVERY_DELAY_SEC: minimum wait before proceeding (default: 3.5)
-        """
+        """Wait on first tool call until the ROS graph stabilizes (auto-enabled in containers)."""
         if self._discovery_warmed_up:
             return {"status": "already_warmed"}
 
@@ -850,8 +797,7 @@ class ROS2Manager:
             timeout_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_TIMEOUT_SEC", 5.0), 0.0)
             stable_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_STABLE_SEC", 1.0), 0.0)
             poll_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_POLL_SEC", 0.1), 0.01)
-            # A graph that was quiet for stable_sec can still be half a graph: Fast DDS repeats its
-            # announcements every 3 s. Fresh servers lost their first message, a stop maybe, that way.
+            # Fast DDS repeats discovery announcements every 3 s; wait past one cycle before trusting stability.
             delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", min(3.5, timeout_sec)), 0.0)
 
             max_wait_sec = max(timeout_sec, delay_sec)
@@ -873,7 +819,7 @@ class ROS2Manager:
                 remaining = max_wait_sec - elapsed
                 step = min(poll_sec, remaining)
 
-                time.sleep(step)  # the graph is updated by the middleware, nothing has to spin
+                time.sleep(step)  # middleware updates the graph without spinning
 
                 snapshot = self._graph_snapshot()
                 polls += 1
@@ -916,7 +862,6 @@ class ROS2Manager:
             if info.qos_profile.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL:
                 durability_transient_local_endpoints_count += 1
 
-        # If all endpoints are reliable, ask for reliable
         if reliability_reliable_endpoints_count == publishers_count:
             qos_profile.reliability = QoSReliabilityPolicy.RELIABLE
         else:
@@ -929,7 +874,6 @@ class ROS2Manager:
                 )
             qos_profile.reliability = QoSReliabilityPolicy.BEST_EFFORT
 
-        # If all endpoints are transient_local, ask for transient_local
         if durability_transient_local_endpoints_count == publishers_count:
             qos_profile.durability = QoSDurabilityPolicy.TRANSIENT_LOCAL
         else:
@@ -949,7 +893,6 @@ class ROS2Manager:
         return sum(info.qos_profile.reliability == QoSReliabilityPolicy.BEST_EFFORT for info in infos)
 
     def resolve_service_name(self, service_name: str) -> str:
-        """The name a call reaches: the server's namespace and remappings applied. Raises on an invalid name."""
         return _resolve(self.node, service_name)
 
     def get_qos_for_publisher_topic(self, node, topic_name: str) -> QoSProfile:
@@ -958,7 +901,7 @@ class ROS2Manager:
 
         subs_info = node.get_subscriptions_info_by_topic(topic_name)
         if not subs_info:
-            return qos  # no subscription -> use default profile
+            return qos
 
         any_reliable = False
         any_transient_local = False
@@ -976,18 +919,14 @@ class ROS2Manager:
 
             if sp.history == QoSHistoryPolicy.KEEP_ALL:
                 any_keep_all = True
-            else:  # KEEP_LAST
+            else:
                 try:
                     max_keep_last_depth = max(max_keep_last_depth, int(sp.depth))
                 except Exception:
-                    # Ignore errors converting depth to int; fallback to default depth if conversion fails.
                     pass
 
-        # Reliability
         qos.reliability = QoSReliabilityPolicy.RELIABLE if any_reliable else QoSReliabilityPolicy.BEST_EFFORT
-        # Durability
         qos.durability = QoSDurabilityPolicy.TRANSIENT_LOCAL if any_transient_local else QoSDurabilityPolicy.VOLATILE
-        # History/depth
         if any_keep_all:
             qos.history = QoSHistoryPolicy.KEEP_ALL
         else:
@@ -1052,7 +991,6 @@ class ROS2Manager:
         result = []
         for pkg_name, iface_list in interfaces.items():
             for iface in iface_list:
-                # iface like "msg/String" or "srv/SetBool"
                 result.append(f"{pkg_name}/{iface}")
 
         return result
@@ -1241,11 +1179,9 @@ class _MCPStreamSession:
 
         if duration is not None and (error := _duration_error("duration", duration)):
             return {"error": error}
-        # Fallback to avoid infinite wait
         if not duration and not message_limit:
-            duration = SUBCRIPTION_DURATION_TIME  # default duration in seconds
+            duration = SUBCRIPTION_DURATION_TIME
 
-        # Dynamically load message class
         parts = msg_type.split("/")
         if len(parts) == 3:
             pkg, _, msg = parts
@@ -1299,7 +1235,7 @@ class _MCPStreamSession:
                             (ros_msg.height, ros_msg.width, 3)
                         )
                         if ros_msg.encoding == "bgr8":
-                            img_array = img_array[..., ::-1]  # Convert BGR to RGB
+                            img_array = img_array[..., ::-1]
                         pil_img = PILImage.fromarray(img_array, mode="RGB")
 
                     buffer = io.BytesIO()
@@ -1427,17 +1363,14 @@ class _MCPStreamSession:
         frequency: float | None = None,
         duration: float | None = None
     ) -> dict:
-        # Validate topic_name
         if not isinstance(topic_name, str) or not topic_name.strip():
             return {"error": "Invalid topic name. It must be a non-empty string."}
 
-        # Validate message_type
         if not isinstance(message_type, str) or "/" not in message_type:
             return {
                 "error": "Invalid message type. It must be a valid ROS2 message type string."
             }
 
-        # Validate data
         if not isinstance(data, dict):
             return {"error": "Invalid data. It must be a dictionary."}
 
@@ -1461,7 +1394,7 @@ class _MCPStreamSession:
             if timing_error:
                 return {"error": timing_error}
 
-        # Not on a temporary node: creating one blocks the event loop for up to 58 ms.
+        # Reuse server node: creating a temporary node here blocks the event loop.
         qos = self.get_qos_for_publisher_topic(self.node, topic_name)
 
         pub = None
@@ -1490,15 +1423,13 @@ class _MCPStreamSession:
                     "elapsed_sec": outcome["elapsed_sec"],
                 }
                 if outcome["stopped_by"]:
-                    # A normal result: a request that ends as CancelledError gets no reply.
                     result["status"] = "stopped"
                     result["stopped_by"] = outcome["stopped_by"]
                 return result
             else:
-                # Stops a running timed publish. No await between that and the publish: the stop must be last.
+                # No await between stopping the loop and publishing so a stop is always last.
                 best_effort = self._best_effort_subscribers(topic_name)
                 if best_effort:
-                    # The old command stops now; the new publisher needs a moment to connect.
                     await self._timed_publish_registry.send_after(
                         topic_key, BEST_EFFORT_PAUSE_SEC, lambda: pub.publish(msg_instance)
                     )
@@ -1509,7 +1440,7 @@ class _MCPStreamSession:
                 if best_effort:
                     await asyncio.sleep(BEST_EFFORT_PAUSE_SEC)
 
-                # A publisher destroyed before this can lose the message.
+                # Wait for reliable acks before finally destroys pub and drops the message.
                 acknowledged = await _wait_for_acknowledgment(pub)
                 result = {
                     "status": "published",
@@ -1539,13 +1470,10 @@ class _MCPStreamSession:
                     pass
 
     def cancel_timed_publish(self, topic_name: str) -> dict:
-        """Stop the timed publish running on ``topic_name`` without publishing
-        anything (the stopped request returns ``status: "stopped"``). Returns
-        whether a loop was actually running. Must be called on the event loop."""
+        """Stop an active timed publish on topic_name (event-loop thread only)."""
         try:
             topic_key = self._timed_publish_registry.key_for(self.node, topic_name)
         except Exception:
-            # A name ROS rejects cannot have a running loop.
             was_active = False
         else:
             was_active = self._timed_publish_registry.cancel(topic_key)
@@ -1570,7 +1498,7 @@ class _MCPStreamSession:
         wait_for_result: bool = False,
         timeout_sec: float = 60.0,
     ) -> dict:
-        goal_id = None  # set once the goal request may be out: from then on every error names it
+        goal_id = None  # set before send_goal_async so timeout/error responses can name it
         accepted = None
         if wait_for_result and not _is_positive_finite(timeout_sec):
             return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
@@ -1602,13 +1530,11 @@ class _MCPStreamSession:
                 goal_msg = action_cls.Goal()
                 set_message_fields(goal_msg, goal_fields)
 
-                # Chosen here so that it can be reported even if the server never answers.
                 goal_uuid = uuid.uuid4()
                 goal_id = goal_uuid.hex
                 send_future = client.send_goal_async(goal_msg, goal_uuid=UUID(uuid=list(goal_uuid.bytes)))
                 executor.spin_until_future_complete(send_future, timeout_sec=GOAL_RESPONSE_TIMEOUT_SEC)
                 if not send_future.done():
-                    # Not a rejection: the request is out and the robot may still act on it.
                     return self._sent_goal_error(
                         action_name,
                         f"Goal request to action server '{action_name}' timed out: no answer within "
@@ -1639,7 +1565,6 @@ class _MCPStreamSession:
                             "nanosec": int(getattr(stamp, "nanosec", 0)),
                         }
                 except Exception:
-                    # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
                     pass
 
                 response = {
@@ -1712,7 +1637,6 @@ class _MCPStreamSession:
             return self._sent_goal_error(action_name, str(e), goal_id, accepted, wait_for_result)
 
     def _cancel_sent_goal(self, action_name: str, goal_id: str) -> bool:
-        """Ask the action server to cancel the goal. True only if it says that it is cancelling this goal."""
         out = self.cancel_action_goal(self.node, action_name, goal_id)
         canceling = [goal.get("goal_id") for goal in out.get("goals_canceling", [])]
         return out.get("return_code") == 0 and goal_id in canceling
@@ -1720,7 +1644,6 @@ class _MCPStreamSession:
     def _sent_goal_error(
         self, action_name: str, reason: str, goal_id: str, accepted: bool | None, cancel: bool
     ) -> dict:
-        """The error for a goal that is already on its way; with ``cancel``, after trying to cancel it."""
         out = {"goal_id": goal_id}
         if accepted:
             out["accepted"] = True
@@ -1752,7 +1675,7 @@ class _MCPStreamSession:
         stamp_nanosec: int = 0,
         wait_timeout_sec: float = 3.0,
     ) -> dict:
-        """``node`` only says in which context and namespace to call; it is not used for the call itself."""
+        """``node`` provides context/namespace only; the call runs on a private node."""
         if not _is_positive_finite(wait_timeout_sec):
             return {"error": f"wait_timeout_sec must be a positive finite number, got {wait_timeout_sec!r}."}
         try:
@@ -2085,9 +2008,7 @@ class _MCPStreamSession:
             return {"error": str(e)}
 
 
-# Backward-compatibility: during incremental edits, some ROS2Manager methods may
-# temporarily live on _MCPStreamSession. Expose them on ROS2Manager so existing
-# tools keep working.
+# Expose methods defined on _MCPStreamSession onto ROS2Manager.
 for _name in (
     "serialize_msg",
     "subscribe_topic",

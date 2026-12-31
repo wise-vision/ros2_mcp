@@ -7,20 +7,16 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""The one place that hands ``sensor_msgs/msg/CompressedImage`` bytes to Pillow."""
-
 import io
 
 from PIL import Image as PILImage
 from PIL import UnidentifiedImageError
 
-# The bytes come from whoever publishes on the topic. Without this list Pillow picks the decoder
-# from the bytes, so a publisher could reach any of them (TIFF, PSD, FPX, ...).
+# Restrict Pillow decoders: bytes come from untrusted topic publishers.
 ACCEPTED_FORMATS = ("JPEG", "PNG")
 
 
 def open_compressed_image(data) -> PILImage.Image:
-    """Open JPEG or PNG bytes; anything else raises a ``ValueError`` that names the accepted formats."""
     try:
         return PILImage.open(io.BytesIO(bytes(data)), formats=ACCEPTED_FORMATS)
     except UnidentifiedImageError:

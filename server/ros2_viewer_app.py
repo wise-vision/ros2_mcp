@@ -19,28 +19,19 @@ from mcp.server.lowlevel.server import request_ctx
 
 
 class _NoSession:
-    """Key for calls made outside an MCP request (direct calls, tests)."""
+    """Sentinel key outside an MCP request (WeakKeyDictionary rejects plain object())."""
 
 
 _NO_SESSION = _NoSession()
 
-# The last Viewer App config, per MCP session. Streamable HTTP and SSE serve many
-# sessions from one process, and a config holds caller-supplied text, so one
-# session must never be served another's. Weak keys: a closed session's entry goes.
+# Per-session viewer config; weak keys drop closed sessions and prevent cross-session leaks.
 _VIEWER_CONFIGS: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
 
-# Characters that could end or confuse the inline <script> the config is written
-# into ("</script", "<!--"). json.dumps already escapes U+2028/U+2029 (ensure_ascii).
+# Escape characters that could break out of inline <script> (json.dumps escapes U+2028/U+2029).
 _SCRIPT_SAFE = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 
 
 def _read_viewer_html() -> str:
-    """
-    Load the Viewer App HTML from a packaged resource.
-
-    The UI is built by esbuild (npm run build) which bundles src/*.tsx
-    into index.html. The MCP tool returns it as a single embedded HTML resource.
-    """
     base = resources.files("server").joinpath("ui", "ros2_viewer_app")
     try:
         return base.joinpath("index.html").read_text(encoding="utf-8")
@@ -80,7 +71,6 @@ def get_last_viewer_config() -> dict | None:
 
 
 def _render_viewer_html(config: dict) -> str | None:
-    """The app page with ``config`` inlined; None if the config is not JSON."""
     try:
         payload = json.dumps(config, separators=(",", ":")).translate(_SCRIPT_SAFE)
     except TypeError:
@@ -94,7 +84,6 @@ def _render_viewer_html(config: dict) -> str | None:
 
 
 def get_viewer_html(config: dict | None = None) -> str:
-    """The app page; a given config is inlined and remembered for this session."""
     html = _render_viewer_html(config) if config else None
     if html is None:
         return _read_viewer_html()
@@ -103,7 +92,6 @@ def get_viewer_html(config: dict | None = None) -> str:
 
 
 def get_viewer_html_with_last_config() -> str:
-    # Renders only. Storing the config again could undo a newer one: this runs on the
-    # event loop while ros2_viewer_app runs in a worker thread.
+    # Render only: storing here would race with ros2_viewer_app in a worker thread.
     config = get_last_viewer_config()
     return (_render_viewer_html(config) if config else None) or _read_viewer_html()

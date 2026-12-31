@@ -20,8 +20,6 @@ TRANSPORTS = ["stdio", "sse", "streamable-http"]
 
 
 def build_parser() -> argparse.ArgumentParser:
-    """CLI definition. Every network option also has an env var so that the
-    Docker image (whose CMD cannot take extra arguments) can be configured."""
     parser = argparse.ArgumentParser()
     parser.add_argument(
         "-t",
