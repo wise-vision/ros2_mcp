@@ -362,6 +362,7 @@ def test_a_withdrawn_message_is_not_sent_later(robot):
         await asyncio.sleep(0.03)
         withdrawn.cancel()
         await asyncio.gather(withdrawn, return_exceptions=True)
+        assert tools_ros2.get_ros()._timed_publish_registry._pausing == {}
         return await _publish(0.0)
 
     assert asyncio.run(scenario())["status"] == "published"
