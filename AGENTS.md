@@ -1,6 +1,6 @@
 # Agent instructions
 
-This repo is a **Python MCP server for ROS 2** (Humble/Jazzy). The packaged entrypoint is `mcp_ros_2_server` (see `pyproject.toml`).
+This repo is a **Python MCP server for ROS 2** (Humble, Jazzy, Lyrical, Rolling). The packaged entrypoint is `mcp_ros_2_server` (see `pyproject.toml`).
 
 ## Project layout
 - `server/` — MCP server (`server.py`), tool handlers (`tools_ros2.py`), ROS 2 logic (`ros2_manager.py`), prompts (`prompts_ros2.py`), transports (`transport.py`).
@@ -10,7 +10,7 @@ This repo is a **Python MCP server for ROS 2** (Humble/Jazzy). The packaged entr
 
 ## Dev setup (preferred)
 Use `uv` (deps are pinned in `uv.lock`):
-- `uv venv`
+- `uv venv --python /usr/bin/python3 --system-site-packages`
 - `uv sync --dev`
 
 Avoid editing `uv.lock` manually.
@@ -27,7 +27,7 @@ Custom prompts can be toggled via `pyproject.toml` `[tool.mcp_ros_2]`, env vars 
 Tests require ROS 2 Python libs (`rclpy`) and some message/interface packages (see CI in `.github/workflows/server_tests.yml`).
 Typical run inside a ROS 2 environment:
 - `source /opt/ros/<distro>/setup.sh`
-- `export PYTHONPATH=.:/opt/ros/<distro>/lib/python3.*/site-packages`
+- `export PYTHONPATH=.:$PYTHONPATH`
 - `uv run pytest`
 
 ## Adding a tool
@@ -50,4 +50,4 @@ Run (stdio):
 ## Repo hygiene
 - Keep diffs minimal; avoid broad reformatting.
 - Don’t commit generated artifacts (`__pycache__/`, `.venv/`, `.pytest_cache/`).
-- New source files should follow the license header conventions in `.licenserc.json`.
+- New source files must carry the MPL-2.0 header (copy it from a neighbouring file with the current year).
