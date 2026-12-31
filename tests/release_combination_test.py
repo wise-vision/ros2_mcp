@@ -280,6 +280,86 @@ def test_a_drive_asked_for_after_a_stop_starts_after_it(robot):
     assert set(received[1:]) == {2.0}
 
 
+def _cancel():
+    return _call("ros2_topic_publish", topic_name="/best_effort_cmd", message_type=FLOAT, data={}, cancel_active_publish=True)
+
+
+@pytest.mark.parametrize("several", [False, True], ids=["one topic", "several topics"])
+def test_a_cancel_stops_a_drive_that_was_asked_for_during_a_pause(robot, several):
+    async def drive():
+        if several:
+            config = {"topic_name": "/best_effort_cmd", "message_type": FLOAT, "data": {"data": 2.0}}
+            return await srv.call_tool(
+                "ros2_publish_multiple_topics", {"topics": [{**config, "frequency": 50, "duration": 1.5}]}
+            )
+        return await _publish(2.0, frequency=50, duration=1.5)
+
+    async def scenario():
+        nudge = asyncio.create_task(_publish(0.5))
+        await asyncio.sleep(0.02)
+        driving = asyncio.create_task(drive())
+        await asyncio.sleep(0.02)
+        answer = await _cancel()
+        await asyncio.gather(nudge, driving)
+        return answer
+
+    answer = asyncio.run(scenario())
+    time.sleep(0.5)
+    assert answer["was_active"] is True, answer
+    assert robot().count(2.0) <= 3, "the drive ran on after the cancel"
+
+
+@pytest.mark.parametrize("timed", [False, True], ids=["single stop", "timed stop"])
+def test_a_stop_never_waits_behind_the_messages_of_others(robot, timed):
+    async def scenario():
+        others = [asyncio.create_task(_publish(float(i))) for i in range(1, 21)]
+        await asyncio.sleep(0.01)
+        start = time.monotonic()
+        stop = asyncio.create_task(_publish(0.0, **({"frequency": 20, "duration": 0.2} if timed else {})))
+        while 0.0 not in robot() and time.monotonic() - start < 4:
+            await asyncio.sleep(0.005)
+        took = time.monotonic() - start
+        answers = await asyncio.gather(stop, *others)
+        return took, answers
+
+    took, answers = asyncio.run(scenario())
+    time.sleep(0.5)
+    assert all(a["status"] == "published" for a in answers), answers
+    assert took < 0.5, f"the stop reached the robot after {took:.2f} s"
+    received = robot()
+    assert received[-1] == 0.0 and received == sorted(received, key=lambda v: (v == 0.0, v)), received
+
+
+def test_a_stop_after_a_waiting_drive_is_not_held_up_by_it(robot):
+    async def scenario():
+        nudge = asyncio.create_task(_publish(0.5))
+        await asyncio.sleep(0.01)
+        drive = asyncio.create_task(_publish(2.0, frequency=50, duration=5))
+        await asyncio.sleep(0.01)
+        start = time.monotonic()
+        stop = await _publish(0.0)
+        return await nudge, await drive, stop, time.monotonic() - start
+
+    nudge, drive, stop, took = asyncio.run(scenario())
+    time.sleep(0.5)
+    assert (nudge["status"], drive["status"], stop["status"]) == ("published", "stopped", "published")
+    assert took < 0.27, f"{took:.2f} s: more than its own two pauses"
+    assert robot()[-1] == 0.0
+
+
+def test_a_withdrawn_message_is_not_sent_later(robot):
+    async def scenario():
+        withdrawn = asyncio.create_task(_publish(9.0))
+        await asyncio.sleep(0.03)
+        withdrawn.cancel()
+        await asyncio.gather(withdrawn, return_exceptions=True)
+        return await _publish(0.0)
+
+    assert asyncio.run(scenario())["status"] == "published"
+    time.sleep(0.5)
+    assert robot() == [0.0]
+
+
 def test_a_best_effort_publisher_lives_before_and_after_its_message(robot, monkeypatch):
     """The loss is rare and depends on the machine, so the pauses are checked as well."""
     node = tools_ros2.get_ros().node
