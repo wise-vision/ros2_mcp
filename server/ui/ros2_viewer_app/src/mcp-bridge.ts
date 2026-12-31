@@ -43,19 +43,19 @@ function withTimeout(answer: Promise<unknown>): Promise<unknown> {
   });
 }
 
-export async function callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {
+export async function callTool(name: string, finalArgs: Record<string, unknown> = {}): Promise<unknown> {
   const g = globalThis as Record<string, unknown>;
   const bridge = (g.mcp || g.MCP || g.__MCP__ || null) as MCPBridge | null;
   if (typeof bridge?.callTool === "function") {
-    return await withTimeout(bridge.callTool({ name, arguments: args }));
+    return await withTimeout(bridge.callTool({ name, arguments: finalArgs }));
   }
   if (typeof bridge?.tools?.call === "function") {
-    return await withTimeout(bridge.tools.call(name, args));
+    return await withTimeout(bridge.tools.call(name, finalArgs));
   }
   const id = rpcId++;
   const answer = new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
-    window.parent?.postMessage({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: args } }, "*");
+    window.parent?.postMessage({ jsonrpc: "2.0", id, method: "tools/call", params: { name, arguments: finalArgs } }, "*");
   });
   return await withTimeout(answer).finally(() => pending.delete(id));
 }
