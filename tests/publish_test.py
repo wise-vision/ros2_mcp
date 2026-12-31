@@ -204,6 +204,22 @@ def test_a_replaced_timed_publish_leaves_its_successor_stoppable(serve, listen):
     asyncio.run(scenario())
 
 
+def test_timed_publishes_on_different_topics_run_at_the_same_time(serve, listen):
+    serve()
+    listeners = [listen("/publish_test/left"), listen("/publish_test/right")]
+
+    async def scenario():
+        drives = [drive("/publish_test/left"), drive("/publish_test/right")]
+        for listener in listeners:
+            await arrived(listener, "moving")
+        assert not any(driving.done() for driving in drives), "one timed publish waited for the other"
+        for driving in drives:
+            driving.cancel()
+        await asyncio.gather(*drives, return_exceptions=True)
+
+    asyncio.run(scenario())
+
+
 def test_a_cancelled_request_stops_publishing(serve, listen):
     serve()
     listener = listen("/publish_test/cancelled")
@@ -242,6 +258,10 @@ def test_the_publisher_is_removed_only_after_the_acknowledgment(manager, robot, 
     assert result == {"status": "published", "data": {"data": "stop"}, "acknowledged": True, "subscribers": 1}
     assert (events[0], events[-1], set(events[1:-1])) == ("publish", "destroy", {"wait"}), events
     wait_for(lambda: bot.received() == ["stop"], "the message arrived")
+
+    events.clear()  # a timed publish does not wait for an acknowledgment
+    asyncio.run(manager.publish_to_topic(bot.topic, STRING, {"data": "tick"}, frequency=20.0, duration=0.1))
+    assert "publish" in events and "wait" not in events, events
 
 
 def test_nobody_listening_is_reported_at_once(manager):
