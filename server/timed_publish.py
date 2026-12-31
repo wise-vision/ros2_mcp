@@ -131,6 +131,26 @@ class StopSignal:
             self._waker = None
 
 
+class _PausingMessage:
+    """A single message that waits for its publisher to connect. Sent once, when the pause is over or when a newer
+    call hurries it; never once its request has been cancelled. ``sent`` is what the request waits for:
+    cancelling the request cancels it at that moment, before the request itself gets to run again."""
+
+    def __init__(self, publish: Callable[[], None]) -> None:
+        self._publish = publish
+        self.sent = asyncio.get_running_loop().create_future()
+
+    def send(self) -> None:
+        if self.sent.done():
+            return
+        try:
+            self._publish()
+        except Exception as e:
+            self.sent.set_exception(e)  # for its own request, not for the one that hurried it
+        else:
+            self.sent.set_result(None)
+
+
 class TimedPublishRegistry:
     """The running timed-publish loop per topic (key = topic name as ROS resolved it).
 
@@ -142,6 +162,7 @@ class TimedPublishRegistry:
 
     def __init__(self) -> None:
         self._signals: dict[str, StopSignal] = {}
+        self._pausing: dict[str, _PausingMessage] = {}
 
     @staticmethod
     def key_for(node, topic_name: str) -> str:
@@ -150,6 +171,22 @@ class TimedPublishRegistry:
         absolute spelling of one topic share a key. Raises ``ValueError`` for
         a name ROS rejects."""
         return node.resolve_topic_name((topic_name or "").strip())
+
+    async def send_after(self, topic_key: str, pause_sec: float, publish: Callable[[], None]) -> None:
+        """Stop the loop on ``topic_key``, then ``publish()`` after a pause, or at once when anything newer
+        arrives on the topic (a message, a timed publish, a cancel). So messages go out in the order they were
+        asked for, nothing follows a newer stop, and nobody ever waits for somebody else's pause. A request that
+        is cancelled during the pause publishes nothing."""
+        self.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
+        message = _PausingMessage(publish)
+        self._pausing[topic_key] = message
+        timer = asyncio.get_running_loop().call_later(pause_sec, message.send)
+        try:
+            await message.sent
+        finally:
+            timer.cancel()
+            if self._pausing.get(topic_key) is message:
+                del self._pausing[topic_key]
 
     def begin(self, topic_key: str) -> StopSignal:
         """Become the timed publish on ``topic_key``: stop the loop already
@@ -169,6 +206,9 @@ class TimedPublishRegistry:
         """Stop the loop registered for ``topic_key`` and unregister it.
         Returns True when a loop was registered, False when no timed publish
         runs on the topic. Synchronous: the caller may publish right after."""
+        message = self._pausing.pop(topic_key, None)
+        if message is not None:
+            message.send()  # it was asked for first, so it goes first
         signal = self._signals.pop(topic_key, None)
         if signal is None:
             return False
@@ -346,14 +386,18 @@ async def run_registered_timed_publish(
     duration: float,
     context_ok: Callable[[], bool] | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
+    signal: StopSignal | None = None,
 ) -> dict:
     """Run one timed-publish loop as the current task, registered for
     ``topic_key``: starting it stops any loop already registered on that
     topic, and the teardown is identity-guarded so a replaced loop cannot
     unregister its successor. Used by both publishing tools; see the module
     docstring for the ordering guarantees this provides. ``sleep`` is a test
-    injection point."""
-    signal = registry.begin(topic_key)
+    injection point. A caller that runs this in a task of its own passes the
+    ``signal`` it got from ``registry.begin``: the task starts later, and a
+    stop that arrives in between must find the loop registered."""
+    if signal is None:
+        signal = registry.begin(topic_key)
     try:
         return await run_timed_publish_loop(
             publish,

@@ -7,7 +7,7 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-from .tools_ros2 import SUBSCRIBE_DISCOVERY_NOTE, format_discovery, get_ros
+from .tools_ros2 import SUBSCRIBE_DISCOVERY_NOTE, format_discovery, get_ros, without_blocking
 from .ros2_manager_extended import ExtendedROS2Manager, TopicSubscriptionConfig
 
 from collections.abc import Sequence
@@ -180,7 +180,7 @@ class PublishMultipleTopicsTool(ToolHandler):
     async def run_tool_async(self, args: dict) -> Sequence[TextContent]:
         topics_arg = args.get("topics", [])
 
-        ros = get_ros_extended()
+        ros = await without_blocking(get_ros_extended)
         # Runs on the event loop inside this request's task: see
         # server/timed_publish.py for the stop/cancel ordering guarantees.
         result = await ros.publish_multiple_topics(topics_arg)

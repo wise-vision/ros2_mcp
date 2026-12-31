@@ -5,6 +5,7 @@
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen)](LICENSE)
 ![ROS 2 Humble](https://img.shields.io/badge/ROS%202-Humble-blue)
 ![ROS 2 Jazzy](https://img.shields.io/badge/ROS%202-Jazzy-purple)
+![ROS 2 Lyrical](https://img.shields.io/badge/ROS%202-Lyrical-teal)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 [![Docker pulls](https://img.shields.io/docker/pulls/wisevision/ros2_mcp?logo=docker)](https://hub.docker.com/r/wisevision/ros2_mcp)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2?logo=discord)](https://discord.gg/9aSw6HbUaw)
@@ -83,7 +84,7 @@ The server must use the same distribution as your robot: ROS 2 does not support 
 
 ROS 1 is not supported (the server uses `rclpy`). Python 3.10 or newer.
 
-Lyrical and Rolling images are published from the first release after 2610.
+Lyrical and Rolling images are published from release 2612 on.
 
 ### 🏷️ Docker image tags
 
@@ -92,7 +93,7 @@ Pick a tag by what you want to happen when we ship something new:
 | Tag | What it is | When it changes | Use it for |
 |---|---|---|---|
 | `:jazzy` (any distro) | The latest release for that distro | At each release, and weekly with security updates of the base image | **Most people.** Pin your robot's distro and get tested updates automatically |
-| `:jazzy-2610`, `:jazzy-2610.1` | That release, exactly | Never. We refuse to overwrite it | Reproducible setups: MCP catalogs, CI, fleets you roll out on your own schedule |
+| `:jazzy-2612`, `:jazzy-2612.1` | That release, exactly | Never. We refuse to overwrite it | Reproducible setups: MCP catalogs, CI, fleets you roll out on your own schedule |
 | `:jazzy-main` | Merged but not yet released | Every merge to `main` | Trying a fix before it is released |
 | `:latest` | The newest LTS (`:lyrical`) | With `:lyrical` | Quick tries when you don't care about the distro. A robot needs its own distro |
 | `:rolling` | The latest release on Rolling | At each release and weekly. Best-effort | Rolling users. There is no frozen Rolling tag, because Rolling itself changes in place |
@@ -106,7 +107,7 @@ Other open-source ROS MCP servers exist. They make different trade-offs; pick by
 | | **ROS2 MCP** (this repo) | [robotmcp/ros-mcp-server](https://github.com/robotmcp/ros-mcp-server) | [LCAS/ros2_mcp](https://github.com/LCAS/ros2_mcp) |
 |---|---|---|---|
 | How it reaches ROS | `rclpy`, directly on the ROS 2 graph (runs where ROS 2 is sourced, or in the Docker image) | `rosbridge` WebSocket; the MCP server can run on a different machine from the robot | ROS 2 package built in your colcon workspace |
-| ROS versions | ROS 2 Humble, Jazzy | ROS 1 and ROS 2 | ROS 2 Humble, Iron, Jazzy (per its README) |
+| ROS versions | ROS 2 Humble, Jazzy, Lyrical | ROS 1 and ROS 2 | ROS 2 Humble, Iron, Jazzy (per its README) |
 | Install | Docker image `wisevision/ros2_mcp`, or `uvx`/`uv` from git | `uvx ros-mcp` (on PyPI) | `git clone`, `rosdep`, `colcon build`; Docker Compose with an SSE endpoint |
 | Transports | stdio, Streamable HTTP, SSE | stdio, `http`, `streamable-http` (`--transport`) | SSE endpoint documented |
 | Read-only mode | Yes: mutating tools are not registered, and a test enforces the classification | No such switch found in its code; tools carry the MCP `readOnlyHint` annotation | Its README lists observation features only |
@@ -208,6 +209,8 @@ docker run --rm -p 127.0.0.1:8123:8123 \
 If the first tool call returns an incomplete list of topics/services right after container start, DDS discovery may still be in progress.
 The server performs a one-time warm-up on the first tool call in container environments; tune it via:
 
+- `MCP_ROS_DISCOVERY_DELAY_SEC` (default: `3.5`): the shortest wait. With less, a fresh server can miss a
+  subscriber, and its first message does not reach it.
 - `MCP_ROS_DISCOVERY_STABLE_SEC` (default: `1.0`)
 - `MCP_ROS_DISCOVERY_TIMEOUT_SEC` (default: `5.0`)
 - `MCP_ROS_DISCOVERY_WARMUP=false` to disable

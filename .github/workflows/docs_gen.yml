@@ -43,7 +43,7 @@ jobs:
           ros-jazzy-example-interfaces \
           ros-jazzy-mavros-msgs \
           ros-jazzy-action-tutorials-interfaces'
-        python3 -m pip install --break-system-packages uv
+        python3 -m pip install --break-system-packages uv==0.9.27
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
     - name: Create and sync uv virtual environment

@@ -9,6 +9,7 @@
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 
+import asyncio
 import rclpy
 from rclpy.node import Node
 from contextlib import ExitStack
@@ -109,9 +110,10 @@ def _parse_env_float(name: str, default: float) -> float:
     if val is None:
         return default
     try:
-        return float(val)
+        number = float(val)
     except ValueError:
         return default
+    return number if math.isfinite(number) else default
 
 
 def _is_container_environment() -> bool:
@@ -147,6 +149,12 @@ def _fresh_default_qos() -> QoSProfile:
         liveliness_lease_duration=base.liveliness_lease_duration,
         avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
     )
+
+
+# A best-effort message is sent once and never again. A publisher that has just been created is not connected on the
+# subscriber's side yet, and one that is destroyed right after publishing can take the message with it: 11 % (Fast DDS)
+# and 19 % (Cyclone DDS) of 200 messages were lost. With both pauses, none.
+BEST_EFFORT_PAUSE_SEC = 0.1
 
 
 async def _wait_for_acknowledgment(pub) -> bool:
@@ -299,6 +307,8 @@ def _private_node(server_node):
         start_parameter_services=False,
         enable_rosout=False,
         use_global_arguments=False,
+        # The one name rclpy subscribes to by itself, for use_sim_time.
+        cli_args=["--ros-args", "-r", "/clock:=" + server_node.resolve_topic_name("/clock")],
         parameter_overrides=[
             # Nobody asks a node that lives for one call for its types either (Jazzy and later).
             Parameter("start_type_description_service", value=False),
@@ -820,7 +830,7 @@ class ROS2Manager:
         - MCP_ROS_DISCOVERY_TIMEOUT_SEC: max wait time (default: 5.0)
         - MCP_ROS_DISCOVERY_STABLE_SEC: required "no changes" window (default: 1.0)
         - MCP_ROS_DISCOVERY_POLL_SEC: polling interval (default: 0.1)
-        - MCP_ROS_DISCOVERY_DELAY_SEC: minimum wait before proceeding (default: 0.0)
+        - MCP_ROS_DISCOVERY_DELAY_SEC: minimum wait before proceeding (default: 3.5)
         """
         if self._discovery_warmed_up:
             return {"status": "already_warmed"}
@@ -839,7 +849,9 @@ class ROS2Manager:
             timeout_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_TIMEOUT_SEC", 5.0), 0.0)
             stable_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_STABLE_SEC", 1.0), 0.0)
             poll_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_POLL_SEC", 0.1), 0.01)
-            delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", 0.0), 0.0)
+            # A graph that was quiet for stable_sec can still be half a graph: Fast DDS repeats its
+            # announcements every 3 s. Fresh servers lost their first message, a stop maybe, that way.
+            delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", min(3.5, timeout_sec)), 0.0)
 
             max_wait_sec = max(timeout_sec, delay_sec)
             if max_wait_sec <= 0.0 and stable_sec <= 0.0:
@@ -930,6 +942,14 @@ class ROS2Manager:
             qos_profile.durability = QoSDurabilityPolicy.VOLATILE
 
         return qos_profile
+
+    def _best_effort_subscribers(self, topic_name: str) -> int:
+        infos = self.node.get_subscriptions_info_by_topic(topic_name)
+        return sum(info.qos_profile.reliability == QoSReliabilityPolicy.BEST_EFFORT for info in infos)
+
+    def resolve_service_name(self, service_name: str) -> str:
+        """The name a call reaches: the server's namespace and remappings applied. Raises on an invalid name."""
+        return _resolve(self.node, service_name)
 
     def get_qos_for_publisher_topic(self, node, topic_name: str) -> QoSProfile:
 
@@ -1493,8 +1513,18 @@ class _MCPStreamSession:
                 # first. There is no await between the stop and this
                 # publish, so the stop command is the last message on the
                 # topic.
-                self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
-                pub.publish(msg_instance)
+                best_effort = self._best_effort_subscribers(topic_name)
+                if best_effort:
+                    # The old command stops now; the new publisher needs a moment to connect.
+                    await self._timed_publish_registry.send_after(
+                        topic_key, BEST_EFFORT_PAUSE_SEC, lambda: pub.publish(msg_instance)
+                    )
+                else:
+                    self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
+                    pub.publish(msg_instance)
+                subscribers = int(pub.get_subscription_count())
+                if best_effort:
+                    await asyncio.sleep(BEST_EFFORT_PAUSE_SEC)
 
                 # Only now, after the publish, keep the publisher alive until
                 # the reliable subscribers acknowledged the message: a
@@ -1505,11 +1535,21 @@ class _MCPStreamSession:
                 # event loop is free between checks. Cancelling the request
                 # ends the wait; the finally below destroys the publisher.
                 acknowledged = await _wait_for_acknowledgment(pub)
-                result = {"status": "published", "data": data, "acknowledged": acknowledged}
+                result = {
+                    "status": "published",
+                    "data": data,
+                    "acknowledged": acknowledged,
+                    "subscribers": subscribers,
+                }
                 if not acknowledged:
                     result["warning"] = (
                         "The message was published, but not every reliable subscriber "
                         f"acknowledged it within {PUBLISH_ACK_TIMEOUT_SEC:g} s."
+                    )
+                if best_effort:
+                    result["note"] = (
+                        f"{best_effort} subscriber(s) use best-effort QoS and cannot confirm that they got the "
+                        "message. For a stop, publish it with frequency and duration."
                     )
                 return result
 
@@ -1919,8 +1959,10 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
-            return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
+        if isinstance(duration_sec, bool) or not isinstance(duration_sec, numbers.Real) or not (
+            math.isfinite(duration_sec) and duration_sec >= 0
+        ):
+            return {"error": f"duration_sec must be a finite number of at least 0, got {duration_sec!r}."}
         try:
             parts = (action_type or "").split("/")
             if len(parts) == 3:
@@ -2001,8 +2043,10 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if not isinstance(duration_sec, numbers.Real) or not math.isfinite(duration_sec):
-            return {"error": f"duration_sec must be a finite number, got {duration_sec!r}."}
+        if isinstance(duration_sec, bool) or not isinstance(duration_sec, numbers.Real) or not (
+            math.isfinite(duration_sec) and duration_sec >= 0
+        ):
+            return {"error": f"duration_sec must be a finite number of at least 0, got {duration_sec!r}."}
         try:
             from action_msgs.msg import GoalStatusArray
 

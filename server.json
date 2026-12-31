@@ -8,11 +8,11 @@
     "url": "https://github.com/wise-vision/ros2_mcp",
     "source": "github"
   },
-  "version": "2610",
+  "version": "2612",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "docker.io/wisevision/ros2_mcp:jazzy-2610",
+      "identifier": "docker.io/wisevision/ros2_mcp:jazzy-2612",
       "transport": {
         "type": "stdio"
       },
@@ -89,9 +89,8 @@
         },
         {
           "name": "MCP_ROS_DISCOVERY_DELAY_SEC",
-          "description": "Minimum delay (seconds) before the first tool proceeds (in addition to stability check)",
-          "isRequired": false,
-          "value": "0.0"
+          "description": "Minimum time (seconds) the first tool call waits for discovery (default: 3.5, but never more than MCP_ROS_DISCOVERY_TIMEOUT_SEC)",
+          "isRequired": false
         }
       ]
     }

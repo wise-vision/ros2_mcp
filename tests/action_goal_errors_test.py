@@ -230,7 +230,7 @@ REMAPPINGS = {
 
 
 @pytest.fixture(params=REMAPPINGS)
-def remapped(request, monkeypatch):
+def remapped(request):
     """The server started with remappings. Action clients follow them from Iron on, but not on Humble; a plain client
     or subscription on "/aliased/_action/..." never does. Nothing may depend on what the environment claims."""
     if rclpy.ok():
@@ -309,6 +309,31 @@ def test_a_service_call_follows_the_remapping_once():
         rclpy.shutdown()
 
 
+def test_a_remapped_simulation_clock_reaches_the_feedback():
+    from builtin_interfaces.msg import Time
+    from rosgraph_msgs.msg import Clock
+
+    if rclpy.ok():
+        rclpy.shutdown()
+    rclpy.init(args=["--ros-args", "-p", "use_sim_time:=true", "-r", "/clock:=/sim/clock"])
+    context = rclpy.Context()
+    rclpy.init(context=context, args=[])
+    action = _Server("/goal_errors_real", CancelResponse.ACCEPT, context=context)
+    clock = action._node.create_publisher(Clock, "/sim/clock", 10)
+    timer = action._node.create_timer(0.02, lambda: clock.publish(Clock(clock=Time(sec=12345))))
+    try:
+        manager = ROS2Manager()
+        goal_id = manager.send_action_goal(action.name, ACTION_TYPE, {"order": 3})["goal_id"]
+        feedback = manager.action_subscribe_feedback(action.name, ACTION_TYPE, duration_sec=3.0, max_messages=1000)
+        assert feedback["messages"][-1]["recv_stamp"]["sec"] == 12345, feedback["messages"][-1]
+        manager.cancel_action_goal(manager.node, action.name, goal_id)
+    finally:
+        timer.cancel()
+        action.close()
+        rclpy.shutdown(context=context)
+        rclpy.shutdown()
+
+
 # --- waits that cannot work, results that are none ---------------------------------------------------
 
 
@@ -332,7 +357,7 @@ def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent
     assert server.accepted == []
 
 
-@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None])
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), None, True])
 def test_no_action_tool_can_be_told_to_listen_forever(manager, bad):
     box: dict = {}
 
