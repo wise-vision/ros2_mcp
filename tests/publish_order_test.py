@@ -168,9 +168,13 @@ def test_the_newest_call_wins_in_any_order(world, reliability):
 
     async def scenario():
         results = []
+        start = time.monotonic()
         for first in range(0, SEQUENCES, 20):  # some at a time: the timing should stay roughly as asked for
+            assert time.monotonic() - start < 60, f"only {first} sequences in 60 s: publishing is far too slow"
             batch = [_run(seed, topics[seed], logs[topics[seed]]) for seed in range(first, min(first + 20, SEQUENCES))]
             results += await asyncio.gather(*batch)
+            if any(any(_violations(*result, logs[topics[seed]])) for seed, result in enumerate(results[first:], first)):
+                break  # broken code can take seconds per sequence: one failing batch is enough
         return results
 
     results = asyncio.run(scenario())

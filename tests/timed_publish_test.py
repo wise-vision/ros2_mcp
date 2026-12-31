@@ -27,12 +27,13 @@ from server.tools_ros2_extended import PublishMultipleTopicsTool
 EPS = 1e-9
 
 
-def run_loop(frequency, duration, wake=lambda request, n: request, on_sleep=None, **loop_args):
+def run_loop(frequency, duration, wake=lambda request, n: request, on_sleep=None, times=None, **loop_args):
     """Run the loop on a virtual clock; ``wake(request, n)`` is how far the n-th sleep moves it.
     Returns (outcome, publish times, number of sleeps, time the loop ended)."""
     origin = 1000.0
     now = [origin]
-    times, sleeps, reads = [], [], []
+    times = [] if times is None else times
+    sleeps, reads = [], []
 
     def clock():
         reads.append(1)
@@ -43,6 +44,7 @@ def run_loop(frequency, duration, wake=lambda request, n: request, on_sleep=None
         sleeps.append(seconds)
         if on_sleep is not None:
             on_sleep(len(sleeps))
+        await asyncio.sleep(0)  # a real wait yields to the event loop
         now[0] += wake(seconds, len(sleeps))
 
     # Without the module's clock: a blocking time.sleep in the loop fails at once instead of really sleeping.
@@ -125,12 +127,12 @@ def test_nothing_is_published_after_the_stop_flag_is_set():
 def test_nothing_can_run_between_the_stop_check_and_the_publish():
     """A stopper scheduled right after the check runs after the publish, so its stop message is the last one.
     An ``await`` between the check and the publish would let it in first."""
-    records, checks = [], []
+    times, checks, published_before_the_stop = [], [], []
     stop = tp.StopSignal()
 
     def stopper():
         stop.stop("x")
-        records.append("STOP")
+        published_before_the_stop.append(len(times))
 
     def context_ok():
         checks.append(1)
@@ -138,24 +140,8 @@ def test_nothing_can_run_between_the_stop_check_and_the_publish():
             asyncio.get_running_loop().call_soon(stopper)
         return True
 
-    now = [0.0]
-
-    async def sleep(seconds):
-        await asyncio.sleep(0)  # a real wait yields to the loop
-        now[0] += seconds
-
-    asyncio.run(
-        tp.run_timed_publish_loop(
-            lambda: records.append("move"),
-            frequency=1.0,
-            duration=50.0,
-            clock=lambda: now[0],
-            sleep=sleep,
-            context_ok=context_ok,
-            stop_signal=stop,
-        )
-    )
-    assert records == ["move", "move", "move", "STOP"]
+    run_loop(1.0, 50.0, times=times, context_ok=context_ok, stop_signal=stop)
+    assert published_before_the_stop == [3] and len(times) == 3
 
 
 def test_the_loop_ends_when_ros_is_gone():
