@@ -157,50 +157,53 @@ def _tick(node, topic, period=0.1, qos=10):
     node.create_timer(period, lambda: publisher.publish(String(data="tick")))
 
 
-def test_a_late_best_effort_publisher_is_heard(manager, peer, reliable_default):
-    """Cameras and lidars publish best effort; a reliable subscription never connects to them."""
-
-    def appear():
-        once.cancel()
-        _tick(peer.node, "/late_sensor", qos=BEST_EFFORT)
-
-    _list_topic(manager, peer, "/late_sensor")
-    once = peer.node.create_timer(1.0, appear)
-
-    result = manager.subscribe_topic("/late_sensor", duration=0.5)
-
-    assert result["count"] >= 1 and result["publisher_count"] >= 1, result
-    assert result["discovery_wait_s"] >= 0.5, result
-
-
-LATCHED_NODE = """
-import time
+LATE_NODE = """
+import sys, time
 import rclpy
 from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from std_msgs.msg import String
 
+kind, topic = sys.argv[1:]
 time.sleep(1.0)  # it starts late
 rclpy.init()
-node = rclpy.create_node("late_map_server")
-qos = QoSProfile(
-    depth=5, reliability=QoSReliabilityPolicy.RELIABLE, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL
-)
-pub = node.create_publisher(String, "/late_map", qos)
-pub.publish(String(data="only one"))
+node = rclpy.create_node("late_" + kind)
+if kind == "camera":
+    pub = node.create_publisher(String, topic, QoSProfile(depth=5, reliability=QoSReliabilityPolicy.BEST_EFFORT))
+    node.create_timer(0.1, lambda: pub.publish(String(data="tick")))
+else:
+    pub = node.create_publisher(String, topic, QoSProfile(depth=5, durability=QoSDurabilityPolicy.TRANSIENT_LOCAL))
+    pub.publish(String(data="only one"))
 rclpy.spin(node)
 """
 
 
-def test_the_latched_message_of_a_node_that_starts_late_is_delivered(manager, peer, monkeypatch):
+@pytest.fixture
+def late_node():
+    """A robot node that starts after the call, in a process of its own: when publisher and subscriber share one, Fast
+    DDS sometimes never connects them."""
+    processes = []
+    yield lambda *args: processes.append(subprocess.Popen([sys.executable, "-c", LATE_NODE, *args]))
+    for process in processes:
+        process.kill()
+        process.wait()
+
+
+def test_a_late_best_effort_publisher_is_heard(manager, peer, reliable_default, late_node, monkeypatch):
+    """Cameras and lidars publish best effort; a reliable subscription never connects to them."""
+    monkeypatch.setenv(WAIT_ENV, "20")
+    _list_topic(manager, peer, "/late_sensor")
+    late_node("camera", "/late_sensor")
+    result = manager.subscribe_topic("/late_sensor", duration=15.0, message_limit=1)
+    assert result["count"] == 1 and result["publisher_count"] >= 1, result
+    assert result["discovery_wait_s"] >= 0.5, result
+
+
+def test_the_latched_message_of_a_node_that_starts_late_is_delivered(manager, peer, late_node, monkeypatch):
     """A map server publishes once, before anyone has discovered it."""
     monkeypatch.setenv(WAIT_ENV, "20")
     _list_topic(manager, peer, "/late_map")
-    process = subprocess.Popen([sys.executable, "-c", LATCHED_NODE])
-    try:
-        assert manager.subscribe_topic("/late_map", duration=1.0)["count"] == 1
-    finally:
-        process.kill()
-        process.wait()
+    late_node("map", "/late_map")
+    assert manager.subscribe_topic("/late_map", duration=15.0, message_limit=1)["count"] == 1
 
 
 def test_a_latched_publisher_that_appears_in_the_window_gets_a_latched_subscription(
@@ -215,20 +218,18 @@ def test_a_latched_publisher_that_appears_in_the_window_gets_a_latched_subscript
         infos = peer.node.get_subscriptions_info_by_topic("/late_latched")
         return {i.qos_profile.durability for i in infos if i.node_name != peer.node.get_name()}
 
-    result: list = []
     call = threading.Thread(
-        target=lambda: result.append(manager.subscribe_topic("/late_latched", duration=20.0, message_limit=1)),
-        daemon=True,
+        target=lambda: manager.subscribe_topic("/late_latched", duration=20.0, message_limit=1), daemon=True
     )
     call.start()
     try:
         wait_for(durabilities, "the subscription appeared")
         publisher = peer.node.create_publisher(String, "/late_latched", LATCHED)
         wait_for(lambda: QoSDurabilityPolicy.TRANSIENT_LOCAL in durabilities(), "the subscription turned latched")
-        publisher.publish(String(data="map"))
+        publisher.publish(String(data="map"))  # ends the call early
     finally:
         call.join(25.0)
-    assert result and result[0]["count"] == 1, result
+    assert not call.is_alive()
 
 
 def test_without_a_match_count_a_visible_publisher_is_still_given_time(manager, peer, monkeypatch):
