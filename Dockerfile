@@ -1,7 +1,5 @@
 ARG ROS_DISTRO=jazzy
-# The viewer bundle is a single platform-independent index.html, so build it on
-# the BUILD platform. Building it under QEMU for arm64 made esbuild's Go binary
-# die with SIGBUS during `npm install` (docker_image.yml, main run 36641741446).
+# The viewer bundle is platform independent: build it natively (esbuild crashes under QEMU).
 FROM --platform=$BUILDPLATFORM node:20-bookworm-slim AS ui_build
 WORKDIR /ui
 COPY server/ui/ros2_viewer_app/package.json server/ui/ros2_viewer_app/package-lock.json /ui/
@@ -12,10 +10,8 @@ COPY server/ui/ros2_viewer_app/src /ui/src
 RUN npm ci --no-audit --no-fund
 RUN npm run build
 
-# WiseVision message packages (lora_msgs is the Data Black Box /get_messages service type), built
-# from a pinned commit for whichever distro this image targets. Building them here, instead of
-# inheriting a prebuilt base image, is what lets every distro (including Lyrical and Rolling) build
-# from the official ros:<distro>-ros-base image.
+# WiseVision message packages (lora_msgs is the /get_messages service type), built from a pinned
+# commit, so every distro builds from the official ros:<distro>-ros-base image.
 FROM ros:${ROS_DISTRO}-ros-base AS msgs_build
 # Rolling only: generate the messages with the same up-to-date packages the final stage runs with
 # (see the upgrade there).
@@ -41,13 +37,9 @@ LABEL io.modelcontextprotocol.server.name="io.github.wise-vision/ros2_mcp" \
       org.opencontainers.image.documentation="https://wisevision.tech/docs" \
       org.opencontainers.image.licenses="MPL-2.0"
 
-# FASTDDS_BUILTIN_TRANSPORTS=UDPv4: with the default RMW (Fast DDS), nodes on the same host
-# exchange data over shared memory, which a container in its own IPC namespace cannot reach:
-# topics are discovered but no messages arrive. UDP-only works without --ipc host. Other RMWs
-# ignore it. (RMW_FASTRTPS_USE_SHM is not a Fast DDS setting and had no effect.)
-#
-# UV_PYTHON pins the venv to the distro's own interpreter: rclpy and every generated message
-# package are C extensions built for exactly that Python.
+# FASTDDS_BUILTIN_TRANSPORTS=UDPv4: Fast DDS uses shared memory between nodes on one host, which a
+# container without --ipc host cannot reach (topics show up but no messages arrive).
+# UV_PYTHON: rclpy and the message packages are C extensions built for the distro's own Python.
 ENV MCP_CUSTOM_PROMPTS="false" \
     MCP_PROMPTS_LOCAL="false" \
     MCP_PROMPTS_PATH="/app/ros2_mcp_prompts" \
@@ -60,15 +52,11 @@ ENV MCP_CUSTOM_PROMPTS="false" \
 
 COPY --from=ghcr.io/astral-sh/uv:0.9.27 /uv /uvx /usr/local/bin/
 
-# REQUIRED must exist on every supported distro: a missing one fails the build.
-# OPTIONAL are extra message types for common stacks (Nav2, MAVROS, MoveIt, ...). They are
-# installed when the distro has them; a missing one fails the build too, unless it is listed in
-# KNOWN_MISSING for that distro, so a package silently disappearing from a release is caught.
-# The image records what it skipped in /etc/ros2_mcp/skipped-packages.
-# Rolling only: its packages change in place, so the base image can be older than the apt repository.
-# Installing on top of it upgrades some packages and not the ones they need (new sensor_msgs, old
-# rosidl_generator_py: the messages no longer import), so upgrade what is installed first. Plain
-# `upgrade` keeps back a package that needs a new one (tf2_kdl, whose split fails to unpack).
+# A missing REQUIRED or OPTIONAL package fails the build, unless an OPTIONAL one is in KNOWN_MISSING
+# for that distro; those are recorded in /etc/ros2_mcp/skipped-packages.
+# Rolling's base image can be older than its apt repository, and installing on top of that breaks the
+# message imports, so upgrade first. Plain `upgrade` on purpose: it keeps back tf2_kdl, whose split
+# fails to unpack.
 RUN set -eu; \
     REQUIRED="rclpy ros2cli rmw-zenoh-cpp rmw-cyclonedds-cpp common-interfaces action-msgs \
       builtin-interfaces example-interfaces tf2-msgs unique-identifier-msgs map-msgs \

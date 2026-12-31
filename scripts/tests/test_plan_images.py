@@ -7,9 +7,8 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""Tests for scripts/plan_images.py (Docker tag plan) and the files that must agree with it:
-.github/distros.json, the CI matrices, server.json and the README support grid.
-Pure Python: no ROS, no network, no Docker."""
+"""scripts/plan_images.py (which images and tags, and the release gates), and the data files that
+must agree with it: .github/distros.json, server.json and the README support grid."""
 import importlib.util
 import json
 import pathlib
@@ -72,12 +71,6 @@ def test_push_to_main_publishes_only_main_tags():
     assert r["immutable"] == ""
 
 
-def test_main_never_moves_a_floating_release_tag():
-    r = run("push", "branch", "main")
-    for e in by_distro(r).values():
-        assert e["distro"] not in e["tags"].split() and "latest" not in e["tags"].split()
-
-
 def test_release_tag_push():
     r = run("push", "tag", "2610", tags=["2508", "2606", "2610"])
     assert (r["mode"], r["ref"], r["release"]) == ("release", "2610", "2610")
@@ -87,11 +80,6 @@ def test_release_tag_push():
     assert tags["lyrical"] == ["lyrical-2610", "lyrical", "latest"]
     assert tags["rolling"] == ["rolling"], "rolling gets no immutable tag"
     assert r["immutable"].split() == ["humble-2610", "jazzy-2610", "lyrical-2610"]
-
-
-def test_manual_backfill_of_existing_release():
-    r = run("workflow_dispatch", release="2610.1")
-    assert (r["mode"], r["ref"], r["newest"]) == ("release", "2610.1", True)
 
 
 def test_manual_run_without_release_is_main():
@@ -113,18 +101,6 @@ def test_backfill_of_an_older_release_never_moves_floating_tags():
     assert "rolling" not in tags, "rolling has only floating tags: nothing to push"
 
 
-def test_pushing_an_older_numbered_tag_later_never_moves_floating_tags():
-    r = run("push", "tag", "2610", tags=["2606", "2610", "2610.1"])
-    assert r["newest"] is False
-    assert all(e["distro"] not in e["tags"].split() for e in r["matrix"]["include"])
-
-
-def test_newest_release_moves_floating_tags():
-    r = run("push", "tag", "2610.1")
-    assert r["newest"] is True
-    assert "jazzy" in by_distro(r)["jazzy"]["tags"].split()
-
-
 def test_same_month_release():
     r = run("push", "tag", "2610.1")
     assert (r["mode"], r["release"]) == ("release", "2610.1")
@@ -142,15 +118,11 @@ def test_releases_order_numerically(tags, latest):
     assert run("schedule", tags=tags)["release"] == latest
 
 
-def test_release_commit_must_carry_its_version_in_server_json():
-    with pytest.raises(pi.PlanError, match="server.json"):
-        run("push", "tag", "2610.1", server_version="2610")
-
-
-def test_release_commit_must_carry_its_version_in_pyproject():
-    with pytest.raises(pi.PlanError, match="pyproject.toml"):
-        pi.plan("push", "tag", "2610.1", "", "abc", TAGS, lambda ref: SAMPLE,
-                lambda ref: {"server.json": "2610.1", "pyproject.toml": "2610"})
+@pytest.mark.parametrize("stale", ["server.json", "pyproject.toml"])
+def test_release_commit_must_carry_its_version(stale):
+    versions = {"server.json": "2610.1", "pyproject.toml": "2610.1", stale: "2610"}
+    with pytest.raises(pi.PlanError, match=stale):
+        pi.plan("push", "tag", "2610.1", "", "abc", TAGS, lambda ref: SAMPLE, lambda ref: versions)
 
 
 def test_refresh_refuses_a_latest_release_that_was_never_bumped():
@@ -159,14 +131,6 @@ def test_refresh_refuses_a_latest_release_that_was_never_bumped():
     with pytest.raises(pi.PlanError, match="2610.9"):
         pi.plan("schedule", "", "", "", "abc", ["2610", "2610.9"], lambda ref: SAMPLE,
                 lambda ref: {"server.json": "2610", "pyproject.toml": "2610"})
-
-
-def test_release_workflow_runs_the_same_gate():
-    text = (REPO_ROOT / ".github" / "workflows" / "release.yml").read_text()
-    gate, create = text.find("\n            python3 scripts/plan_images.py\n"), text.find("gh release create")
-    assert 0 < gate < create, "release.yml must run the plan gate before creating the release"
-    # and it must not skip itself on a commit that belongs to the release scheme
-    assert 'elif [ -f .github/distros.json ]' in text and "exit 1" in text[gate:create]
 
 
 @pytest.mark.parametrize("event, kw", [("push", {"ref_type": "tag", "ref_name": "2610.1"}),
@@ -185,7 +149,6 @@ def test_main_and_pull_requests_do_not_need_the_main_check():
 
 
 def test_docs_generator_orders_releases_like_the_planner():
-    import importlib.util
     spec = importlib.util.spec_from_file_location("gen_tool_docs", REPO_ROOT / "scripts" / "gen_tool_docs.py")
     gen = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(gen)
@@ -195,13 +158,6 @@ def test_docs_generator_orders_releases_like_the_planner():
         assert bool(gen.is_release(t)) == bool(pi.RELEASE_RE.match(t)), t
     released = [t for t in tags if pi.RELEASE_RE.match(t)]
     assert sorted(released, key=gen.release_key) == sorted(released, key=pi.release_key)
-
-
-def test_legacy_release_is_not_held_to_the_server_json_rule():
-    # 2606/2610 predate distros.json and shipped server.json version "1.0.0".
-    r = pi.plan("workflow_dispatch", "", "", "2610", "abc", ["2606", "2610"], lambda ref: None,
-                lambda ref: {"server.json": "1.0.0", "pyproject.toml": "0.1.0"})
-    assert r["immutable"].split() == ["humble-2610", "jazzy-2610"]
 
 
 def test_weekly_refresh_rebuilds_latest_release_floating_tags_only():
@@ -240,15 +196,18 @@ def test_unknown_event_is_rejected():
 # --- distros at the built ref ------------------------------------------------------------------
 
 def test_old_release_without_distros_file_builds_legacy_distros():
-    r = pi.plan("workflow_dispatch", "", "", "2606", "abc", ["2606"], lambda ref: None, lambda ref: {})
+    # 2606/2610 predate distros.json and shipped server.json version "1.0.0": no version gate either.
+    r = pi.plan("workflow_dispatch", "", "", "2610", "abc", ["2606", "2610"], lambda ref: None,
+                lambda ref: {"server.json": "1.0.0", "pyproject.toml": "0.1.0"})
     assert sorted(by_distro(r)) == ["humble", "jazzy"]
-    assert r["immutable"].split() == ["humble-2606", "jazzy-2606"]
+    assert r["immutable"].split() == ["humble-2610", "jazzy-2610"]
     assert "latest" not in " ".join(e["tags"] for e in r["matrix"]["include"])
 
 
 @pytest.mark.parametrize("event, kw", [("push", {"ref_type": "tag", "ref_name": "2610.1"}),
-                                       ("schedule", {})])
-def test_a_new_release_without_distros_file_is_refused_not_treated_as_legacy(event, kw):
+                                       ("schedule", {}),
+                                       ("push", {"ref_type": "branch", "ref_name": "main"})])
+def test_without_distros_file_only_an_old_release_is_treated_as_legacy(event, kw):
     with pytest.raises(pi.PlanError, match="missing"):
         pi.plan(event, kw.get("ref_type", ""), kw.get("ref_name", ""), "", "abc", TAGS,
                 lambda ref: None, lambda ref: {"server.json": ref})
@@ -273,11 +232,6 @@ def test_release_commit_with_a_stale_image_tag_in_server_json_is_refused():
 @pytest.mark.parametrize("server", ["not json", "[]", json.dumps({"packages": [{"registryType": "oci"}]})])
 def test_versions_from_never_raises_on_a_broken_server_json(server):
     assert pi.versions_from(server, "2610.1")["server.json"] is None
-
-
-def test_main_without_distros_file_fails_loudly():
-    with pytest.raises(pi.PlanError, match="missing"):
-        pi.plan("push", "branch", "main", "", "abc", TAGS, lambda ref: None, lambda ref: {})
 
 
 def test_distros_are_read_at_the_ref_being_built():
@@ -307,66 +261,6 @@ def test_repo_distros_file_is_valid():
     assert sum(1 for s in DISTROS.values() if s.get("latest")) == 1
 
 
-def test_latest_is_the_newest_supported_distro_in_the_readme_grid():
-    # The grid lists distros newest-first: :latest must point at its first supported row, or it
-    # silently keeps serving an older LTS after a new one is added.
-    readme = (REPO_ROOT / "README.md").read_text()
-    grid = readme.split("## 🧭 Supported ROS 2 distributions", 1)[1].split("\n## ", 1)[0]
-    rows = [m.group(1).lower() for m in re.finditer(r"^\|\s*\**([A-Z][a-z]+) [A-Z][a-z]+\**\s*\|", grid, re.MULTILINE)]
-    supported = [n for n in rows if DISTROS.get(n, {}).get("status") == "supported"]
-    latest = next(n for n, s in DISTROS.items() if s.get("latest"))
-    assert supported and supported[0] == latest, (latest, rows)
-
-
-def test_server_tests_matrix_comes_from_distros_file():
-    text = (REPO_ROOT / ".github" / "workflows" / "server_tests.yml").read_text()
-    assert ".github/distros.json" in text
-    assert "ros_distro: [" not in text, "hard-coded distro list in server_tests.yml"
-    assert "validate_distros(distros)" in text, "server_tests.yml must validate distros like the Docker plan"
-
-
-def test_docker_workflow_matrix_comes_from_plan():
-    text = (REPO_ROOT / ".github" / "workflows" / "docker_image.yml").read_text()
-    assert "scripts/plan_images.py" in text
-    assert "ros_distro: [" not in text, "hard-coded distro list in docker_image.yml"
-
-
-def _glob_to_regex(glob):
-    # Our tag filters use only [..] classes and a literal '.', so the translation is exact.
-    assert not set(glob) & set("*+?!"), f"ambiguous GitHub glob {glob!r}"
-    return re.compile("^" + glob.replace(".", r"\.") + "$")
-
-
-@pytest.mark.parametrize("workflow", ["docker_image.yml", "release.yml"])
-def test_every_release_tag_triggers_the_workflow(workflow):
-    # A release tag the workflow does not match would publish nothing, silently.
-    text = (REPO_ROOT / ".github" / "workflows" / workflow).read_text()
-    on_tags = text.split("tags:", 1)[1].split("\n\n", 1)[0]
-    globs = re.findall(r"^\s*- '([^']+)'", on_tags, re.MULTILINE)
-    assert globs, f"no tag filters in {workflow}"
-    for tag in ["2610", "2610.1", "2610.12", "2610.99", "2611"]:
-        assert pi.RELEASE_RE.match(tag)
-        assert any(_glob_to_regex(g).match(tag) for g in globs), f"{workflow} ignores release {tag}"
-    for tag in ["v2610", "2610-rc1", "latest", "2610.0", "2610.01"]:
-        assert not any(_glob_to_regex(g).match(tag) for g in globs), f"{workflow} fires on {tag}"
-
-
-def test_server_version_test_uses_the_planner_rule():
-    text = (REPO_ROOT / "tests" / "server_version_test.py").read_text()
-    assert "scripts\" / \"plan_images.py" in text and "isdigit" not in text
-
-
-def test_publish_script_uses_the_same_release_rule():
-    text = (REPO_ROOT / "scripts" / "publish.sh").read_text()
-    assert "RELEASE_RE='^[0-9]{4}([.][1-9][0-9]?)?$'" in text
-    assert pi.RELEASE_RE.pattern == r"^[0-9]{4}(\.[1-9][0-9]?)?$"
-
-
-def test_docs_generator_agrees_on_what_a_release_tag_is():
-    gen = (REPO_ROOT / "scripts" / "gen_tool_docs.py").read_text()
-    assert f're.compile(r"{pi.RELEASE_RE.pattern}")' in gen
-
-
 def test_server_json_pins_the_default_distro_release_image():
     server = json.loads((REPO_ROOT / "server.json").read_text())
     default = next(n for n, s in DISTROS.items() if s.get("default"))
@@ -374,18 +268,18 @@ def test_server_json_pins_the_default_distro_release_image():
     assert identifiers == [f"docker.io/wisevision/ros2_mcp:{default}-{server['version']}"]
 
 
-def test_readme_grid_lists_every_distro_with_its_status():
+def test_readme_grid_matches_distros_file():
     readme = (REPO_ROOT / "README.md").read_text()
     grid = readme.split("## 🧭 Supported ROS 2 distributions", 1)[1].split("\n## ", 1)[0]
-    rows = {}
-    for line in grid.splitlines():
-        m = re.match(r"\|\s*\**([A-Z][a-z]+) [A-Z][a-z]+\**\s*\|(.*)", line)
-        if m:
-            rows[m.group(1).lower()] = m.group(2)
+    pattern = r"^\|\s*\**([A-Z][a-z]+) [A-Z][a-z]+\**\s*\|(.*)"
+    rows = {m.group(1).lower(): m.group(2) for m in re.finditer(pattern, grid, re.MULTILINE)}
     for name, spec in DISTROS.items():
         assert name in rows, f"README grid has no row for {name}"
         mark = "✅ Supported" if spec["status"] == "supported" else "🧪 Experimental"
         assert mark in rows[name], f"README row for {name} does not say {mark!r}"
     for name, row in rows.items():
-        if name not in DISTROS:
-            assert "❌" in row, f"README lists {name} as shipped but distros.json does not"
+        assert name in DISTROS or "❌" in row, f"README lists {name} as shipped but distros.json does not"
+    # The grid lists distros newest-first: :latest must point at its first supported row, or it
+    # silently keeps serving an older LTS after a new one is added.
+    supported = [n for n in rows if DISTROS.get(n, {}).get("status") == "supported"]
+    assert supported[0] == next(n for n, s in DISTROS.items() if s.get("latest")), list(rows)

@@ -8,20 +8,10 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""End-to-end smoke client: drives the real server over stdio against a live ROS 2 graph.
-
-Runs inside a ros2_mcp image while ``scripts/smoke_e2e.sh`` publishes on ``$SMOKE_TOPIC`` (a name
-unique to that run, so a foreign publisher on the same ROS domain cannot satisfy the checks) from
-a second container. It starts the server through ``/app/scripts/run_server.sh``, the same script
-the image's CMD runs, with ``ROS2_MCP_READONLY=1``, and asserts through the MCP protocol:
-
-1. the server initialises and reports a real release version;
-2. read-only mode registers only tools on the server's own read-only allowlist
-   (``server/tool_safety.py``), and none of its mutating tools;
-3. ``ros2_topic_list`` sees ``$SMOKE_TOPIC`` as ``std_msgs/msg/String``;
-4. ``ros2_topic_subscribe`` receives ``$SMOKE_PAYLOAD`` from the other container.
-
-Prints ``SMOKE OK`` and exits 0 on success; prints ``SMOKE FAIL: <reason>`` and exits 1 otherwise.
+"""End-to-end smoke client, run in the image by scripts/smoke_e2e.sh: starts the server through
+run_server.sh in read-only mode and checks over MCP stdio its version, that exactly the read-only
+tools are registered, and that it discovers and receives ``$SMOKE_TOPIC`` from another container.
+Prints ``SMOKE OK`` and exits 0, else ``SMOKE FAIL: <reason>`` and exits 1.
 """
 
 import asyncio
