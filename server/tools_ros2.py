@@ -8,13 +8,11 @@
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 from collections.abc import Sequence
-from typing import Optional
 from mcp.types import (
     Tool,
     TextContent,
     ImageContent,
     EmbeddedResource,
-    LoggingLevel,
 )
 
 import importlib.util
@@ -32,8 +30,7 @@ from .timed_publish import (
 )
 
 _ros_instance = None
-# Tool handlers run concurrently in worker threads (server.call_tool uses
-# asyncio.to_thread), so first-call singleton creation can race: guard it.
+# Guard first-call singleton init across concurrent worker threads.
 _ros_instance_lock = threading.Lock()
 
 
@@ -53,13 +50,12 @@ def get_ros() -> ros2_manager.ROS2Manager:
     return _ros_instance
 
 
-# One lock per event loop: calls that arrive during the discovery wait continue in the order they came in.
+# Per-loop lock so calls arriving during discovery warmup proceed in arrival order.
 _arrivals: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
 
 
 async def without_blocking(get):
-    """``get()``, one of the ``get_ros`` functions, from the event loop. The first call waits for ROS 2 discovery,
-    several seconds in a container; that happens in a worker thread, so that other clients are served meanwhile."""
+    """Run initial ROS discovery off the event loop so other clients stay served."""
     async with _arrivals.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
         ros = _ros_instance
         if ros is not None and ros.node.context.ok() and ros._discovery_warmed_up:
@@ -180,7 +176,6 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
         force_call = args.get("force_call")
 
         ros = get_ros()
-        # Check if service exists, under the name the call will reach (namespace and remappings applied)
         try:
             resolved_name = ros.resolve_service_name(service_name)
         except Exception as e:
@@ -191,7 +186,6 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
             asked = f"'{service_name}'" + (f" (here '{resolved_name}')" if resolved_name != service_name else "")
             error = {"error": f"Service {asked} is not available."}
             return [TextContent(type="text", text=json.dumps(error, indent=2))]
-        # Get required fields
         required_fields = ros.get_request_fields(service_type)
         if "error" in required_fields:
             error = {"error": required_fields["error"]}
@@ -270,7 +264,6 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
 
         outputs: list[TextContent | ImageContent] = []
 
-        # Handle error case
         if isinstance(result, dict) and "error" in result:
             outputs.append(
                 TextContent(
@@ -280,7 +273,6 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
             )
             return outputs
 
-        # Handle messages
         messages = result if isinstance(result, list) else result.get("messages", [])
         count = len(messages) if isinstance(result, list) else result.get("count", 0)
         summary = f"[{topic_name}] {count} messages received."
@@ -289,7 +281,6 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
         outputs.append(TextContent(type="text", text=summary))
 
         for i, msg in enumerate(messages):
-            # Check if message is an image
             if (
                 isinstance(msg, dict)
                 and msg.get("type") == "image"
@@ -304,23 +295,20 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
                     )
                 )
             else:
-                # Regular text message
                 formatted = json.dumps({f"{topic_name}#{i}": msg}, indent=2)
                 outputs.append(TextContent(type="text", text=formatted))
 
         return outputs
 
 
-# Legacy support for wisevision_data_black_box
 class ROS2GetMessages(toolhandler.ToolHandler):
     def __init__(self):
         super().__init__("ros2_get_messages_stored_in_influx_data_base")
 
     def unavailable_reason(self) -> str | None:
-        # find_spec only locates the module: cheap enough for start-up.
         try:
             spec = importlib.util.find_spec("lora_msgs.srv")
-        except Exception:  # no lora_msgs at all, or one that fails on import
+        except Exception:
             spec = None
         if spec is not None and spec.origin:  # a bare source directory has no origin
             return None
@@ -706,7 +694,7 @@ class ROS2ActionRequestResult(toolhandler.ToolHandler):
         action_name = args.get("action_name")
         action_type = args.get("action_type")
         goal_id_hex = args.get("goal_id_hex")
-        timeout_sec = args.get("timeout_sec", 60.0)  # can be None
+        timeout_sec = args.get("timeout_sec", 60.0)
         wait_for_service_sec = float(args.get("wait_for_service_sec", 3.0))
 
         ros = get_ros()

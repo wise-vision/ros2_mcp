@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -8,12 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""CompressedImage data is decoded as JPEG or PNG only, on all three paths that open it.
-
-The bytes come from whoever publishes on the topic. Without a format list Pillow picks the decoder
-from the bytes, so a publisher could reach any of its decoders (TIFF, PSD, FPX, ...).
-"""
-
 import base64
 import io
 from unittest.mock import MagicMock, patch
@@ -46,7 +40,6 @@ def _viewer_stream(msg) -> dict:
 
 
 def _node_delivering(msg):
-    """A stand-in node and executor: the first spin hands ``msg`` to the subscription's callback."""
     node, executor, callbacks = MagicMock(), MagicMock(), []
     node.get_topic_names_and_types.return_value = [(TOPIC, [TYPE])]
     node.create_subscription.side_effect = lambda cls, name, callback, qos: callbacks.append(callback)
@@ -95,7 +88,6 @@ def test_jpeg_and_png_are_decoded(path, image_format, label):
     assert image["mimeType"] == f"image/{decoded.format.lower()}"
 
 
-# A label that claims JPEG must not get other bytes through. None: an empty frame.
 @pytest.mark.parametrize("path", PATHS)
 @pytest.mark.parametrize("image_format", ["TIFF", None])
 def test_other_data_is_refused_and_the_accepted_formats_named(path, image_format):

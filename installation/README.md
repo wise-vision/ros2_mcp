@@ -1,5 +1,7 @@
 # Installation guide
 
+The examples use the image for ROS 2 Jazzy. Replace `jazzy` with `humble` or `lyrical` to match your robot.
+
 ## Configure Visual Studio Code Copilot
 
 This tutorial will guide you through the process of configuring Visual Studio Code Copilot, an AI-powered code completion tool for developers. Copilot integrates seamlessly with VS Code to provide intelligent code suggestions, accelerate development, and improve productivity across multiple programming languages.
@@ -21,7 +23,7 @@ Before you begin, ensure you have the following:
 
 ![Choose docker](../docs/assets/vscode_add_mcp_2.png)
 
-4. Enter the name of the image `mcp/ros2`
+4. Enter the name of the image `wisevision/ros2_mcp:jazzy`
 
 ![Enter image name](../docs/assets/vscode_add_mcp_3.png)
 
@@ -51,7 +53,7 @@ Before you begin, ensure you have the following:
       "run",
       "-i",
       "--rm",
-      "wisevision/ros2_mcp:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -69,7 +71,7 @@ To use custom messages [create folder](#add-custom-messages) and paste it into c
       "-i",
       "--rm",
       "-v", "~/mcp_custom_messages:/app/custom_msgs",
-      "wisevision/ros2_mcp:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -80,14 +82,14 @@ To use custom messages [create folder](#add-custom-messages) and paste it into c
 To use custom prompts:
 ```json
 {
-  "mcp_server_ros_2": {
+  "ros2_mcp": {
     "command": "docker",
     "args": [
       "run",
       "-i",
       "--rm",
       "-e", "MCP_CUSTOM_PROMPTS=true",
-      "wisevision/mcp_server_ros_2:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -98,7 +100,7 @@ To use custom prompts:
 To use custom prompts from local folder:
 ```json
 {
-  "mcp_server_ros_2": {
+  "ros2_mcp": {
     "command": "docker",
     "args": [
       "run",
@@ -107,7 +109,7 @@ To use custom prompts from local folder:
       "-e", "MCP_CUSTOM_PROMPTS=true",
       "-e", "MCP_PROMPTS_LOCAL=true",
       "-v", "<path_to_folder>/ros2_mcp_prompts:/app/ros2_mcp_prompts",
-      "wisevision/mcp_server_ros_2:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -137,7 +139,7 @@ Install by cloning the repository and building the package.
 ```bash
 git clone https://github.com/wise-vision/ros2_mcp.git
 cd ros2_mcp
-docker build -t wisevision/ros2_mcp .
+docker build -t wisevision/ros2_mcp:jazzy --build-arg ROS_DISTRO=jazzy .
 ```
 
 
@@ -161,7 +163,7 @@ docker build -t wisevision/ros2_mcp .
       "run",
       "-i",
       "--rm",
-      "wisevision/ros2_mcp:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -179,7 +181,7 @@ To use custom messages [create folder](#add-custom-messages) and paste it into c
       "-i",
       "--rm",
       "-v", "~/mcp_custom_messages:/app/custom_msgs",
-      "wisevision/ros2_mcp:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -190,14 +192,14 @@ To use custom messages [create folder](#add-custom-messages) and paste it into c
 To use custom prompts:
 ```json
 {
-  "mcp_server_ros_2": {
+  "ros2_mcp": {
     "command": "docker",
     "args": [
       "run",
       "-i",
       "--rm",
       "-e", "MCP_CUSTOM_PROMPTS=true",
-      "wisevision/mcp_server_ros_2:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -208,7 +210,7 @@ To use custom prompts:
 To use custom prompts from local folder:
 ```json
 {
-  "mcp_server_ros_2": {
+  "ros2_mcp": {
     "command": "docker",
     "args": [
       "run",
@@ -217,7 +219,7 @@ To use custom prompts from local folder:
       "-e", "MCP_CUSTOM_PROMPTS=true",
       "-e", "MCP_PROMPTS_LOCAL=true",
       "-v", "<path_to_folder>/ros2_mcp_prompts:/app/ros2_mcp_prompts",
-      "wisevision/mcp_server_ros_2:<humble/jazzy>"
+      "wisevision/ros2_mcp:jazzy"
     ],
     "env": {},
     "working_directory": null,
@@ -230,11 +232,11 @@ To use custom prompts from local folder:
 
 After saving you should see indicator that the MCP server is running. You can now test the setup by using the AI features in WARP.
 
-# Build docker image locally:
+## Build Docker image locally
 ```bash
 git clone https://github.com/wise-vision/ros2_mcp.git
 cd ros2_mcp
-docker build -t ros2_mcp:<humble/jazzy>  --build-arg ROS_DISTRO=<humble/jazzy> .
+docker build -t ros2_mcp:jazzy --build-arg ROS_DISTRO=jazzy .
 ```
 
 ---
@@ -262,12 +264,13 @@ colcon build
 
 To add ROS2 MCP to OpenAI's CODEX (the easiest way - using Docker), follow these steps:
 
-1. Open codex: 
+1. Open codex:
    ```bash
    codex
+   ```
 
-You should see similar output:
-![codex_add_mcp](../docs/assets/codex_cli_add_mcp.png)
+2. Add the MCP server as shown:
+   ![codex_add_mcp](../docs/assets/codex_cli_add_mcp.png)
 
 3. **Restart codex (required!)**
 

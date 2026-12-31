@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -8,11 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""A new subscription is connected before its receive window counts, with the QoS the publishers call for.
-
-The window logic runs on a virtual clock. Real nodes show only what needs DDS.
-"""
-
 import subprocess
 import sys
 import threading
@@ -41,9 +36,6 @@ def _default_wait(monkeypatch):
     monkeypatch.delenv(WAIT_ENV, raising=False)
 
 
-# --- the window, on a virtual clock -------------------------------------------------------------------
-
-
 @pytest.fixture
 def subscription(monkeypatch):
     node, executor = MagicMock(), MagicMock()
@@ -60,20 +52,18 @@ def subscription(monkeypatch):
     node.destroy_node.assert_called_once()
 
 
-# match: when the publisher appears; sample: when its message arrives; limit: the setting of the discovery
-# wait; wait: how long it took; end: when the call returns. "graph" is Humble, without a match count.
 @pytest.mark.parametrize(
     "match, sample, duration, limit, source, wait, end",
     [
-        (0.3, 0.5, 0.25, 0.55, "matched", 0.3, 0.5),  # matched after a window counted from the call
+        (0.3, 0.5, 0.25, 0.55, "matched", 0.3, 0.5),
         (0.2, 0.4, 0.25, 0.55, "graph", 0.2, 0.4),
         (0.0, 0.1, 0.25, 0.55, "matched", 0.0, 0.1),
-        (0.2, 0.1, None, 0.55, "matched", 0.1, 0.1),  # a message before the next count
-        (0.0, None, 0.25, 0.55, "matched", 0.0, 0.25),  # connected but silent
-        (None, None, 0.25, 0.55, "matched", 0.55, 0.8),  # nobody: the wait runs out between polls
-        (0.0, 0.4, 0.02, 5, "graph", 0.0, 0.4),  # a visible publisher is given time to connect
-        (0.0, None, 0.2, 5, "graph", 0.0, 1.2),  # and a silent one costs only that time
-        (0.3, 0.5, 2.0, 0, "matched", 0.0, 0.5),  # no wait: one found in the window is counted
+        (0.2, 0.1, None, 0.55, "matched", 0.1, 0.1),
+        (0.0, None, 0.25, 0.55, "matched", 0.0, 0.25),
+        (None, None, 0.25, 0.55, "matched", 0.55, 0.8),
+        (0.0, 0.4, 0.02, 5, "graph", 0.0, 0.4),
+        (0.0, None, 0.2, 5, "graph", 0.0, 1.2),
+        (0.3, 0.5, 2.0, 0, "matched", 0.0, 0.5),
     ],
 )
 def test_topic_subscription_window(monkeypatch, subscription, match, sample, duration, limit, source, wait, end):
@@ -121,7 +111,7 @@ def test_topic_subscription_window(monkeypatch, subscription, match, sample, dur
 @pytest.mark.parametrize("initial_count, expected", [(1, 1), (RuntimeError("count unavailable"), None)])
 def test_keep_messages_when_publisher_count_becomes_unavailable(subscription, initial_count, expected):
     manager, node, executor = subscription
-    node.count_publishers.side_effect = RuntimeError("graph unavailable")  # must not hold up delivery
+    node.count_publishers.side_effect = RuntimeError("graph unavailable")
     count = node.create_subscription.return_value.get_publisher_count
     count.side_effect = [initial_count, RuntimeError("publisher gone")]
 
@@ -132,22 +122,16 @@ def test_keep_messages_when_publisher_count_becomes_unavailable(subscription, in
     executor.spin_once.side_effect = deliver
     result = manager.subscribe_topic("/pose", message_limit=2)
     assert result["messages"] == [manager.serialize_msg(String(data=f"pose={n}")) for n in (1, 2)]
-    assert result["publisher_count"] == expected
-    assert result["discovery_wait_s"] < 1.0
-
-
-# --- real nodes ---------------------------------------------------------------------------------------
+    assert result["publisher_count"] == expected and result["discovery_wait_s"] < 1.0
 
 
 @pytest.fixture
 def reliable_default(monkeypatch):
-    """What SYSTEM_DEFAULT means for a subscription under Cyclone DDS. Fast DDS makes it best effort, which would
-    connect to a best-effort publisher by luck."""
+    # Fast DDS defaults subscriptions to best effort; force reliable to catch QoS mismatch.
     monkeypatch.setattr(ros2_manager, "_fresh_default_qos", lambda: QoSProfile(depth=10))
 
 
 def _list_topic(manager, peer, topic):
-    """Make the topic visible without publishing on it."""
     peer.node.create_subscription(String, topic, lambda _m: None, 10)
     wait_for(lambda: topic in dict(manager.node.get_topic_names_and_types()), f"{topic} showed up")
 
@@ -164,7 +148,7 @@ from rclpy.qos import QoSDurabilityPolicy, QoSProfile, QoSReliabilityPolicy
 from std_msgs.msg import String
 
 kind, topic = sys.argv[1:]
-time.sleep(1.0)  # it starts late
+time.sleep(1.0)
 rclpy.init()
 node = rclpy.create_node("late_" + kind)
 if kind == "camera":
@@ -179,8 +163,7 @@ rclpy.spin(node)
 
 @pytest.fixture
 def late_node():
-    """A robot node that starts after the call, in a process of its own: when publisher and subscriber share one, Fast
-    DDS sometimes never connects them."""
+    # Own process: Fast DDS sometimes fails to match late intra-process participants.
     processes = []
     yield lambda *args: processes.append(subprocess.Popen([sys.executable, "-c", LATE_NODE, *args]))
     for process in processes:
@@ -189,7 +172,6 @@ def late_node():
 
 
 def test_a_late_best_effort_publisher_is_heard(manager, peer, reliable_default, late_node, monkeypatch):
-    """Cameras and lidars publish best effort; a reliable subscription never connects to them."""
     monkeypatch.setenv(WAIT_ENV, "20")
     _list_topic(manager, peer, "/late_sensor")
     late_node("camera", "/late_sensor")
@@ -199,7 +181,6 @@ def test_a_late_best_effort_publisher_is_heard(manager, peer, reliable_default, 
 
 
 def test_the_latched_message_of_a_node_that_starts_late_is_delivered(manager, peer, late_node, monkeypatch):
-    """A map server publishes once, before anyone has discovered it."""
     monkeypatch.setenv(WAIT_ENV, "20")
     _list_topic(manager, peer, "/late_map")
     late_node("map", "/late_map")
@@ -209,8 +190,7 @@ def test_the_latched_message_of_a_node_that_starts_late_is_delivered(manager, pe
 def test_a_latched_publisher_that_appears_in_the_window_gets_a_latched_subscription(
     manager, peer, reliable_default, monkeypatch
 ):
-    """Seen from another node: delivery alone proves nothing, Fast DDS often hands an old message to a volatile
-    subscription too."""
+    # Inspect durability directly: Fast DDS can deliver a latched sample to a volatile subscription.
     monkeypatch.setenv(WAIT_ENV, "0")
     _list_topic(manager, peer, "/late_latched")
 
@@ -226,14 +206,13 @@ def test_a_latched_publisher_that_appears_in_the_window_gets_a_latched_subscript
         wait_for(durabilities, "the subscription appeared")
         publisher = peer.node.create_publisher(String, "/late_latched", LATCHED)
         wait_for(lambda: QoSDurabilityPolicy.TRANSIENT_LOCAL in durabilities(), "the subscription turned latched")
-        publisher.publish(String(data="map"))  # ends the call early
+        publisher.publish(String(data="map"))
     finally:
         call.join(25.0)
     assert not call.is_alive()
 
 
 def test_without_a_match_count_a_visible_publisher_is_still_given_time(manager, peer, monkeypatch):
-    """Humble: the publisher is visible at once, so waiting for visibility alone waits for nothing."""
     for cls in Subscription.__mro__:  # Lyrical inherits it from a base class
         if "get_publisher_count" in vars(cls):
             monkeypatch.delattr(cls, "get_publisher_count")
@@ -258,7 +237,7 @@ def test_a_topic_nobody_publishes_does_not_eat_the_window_of_the_others(manager,
     empty, busy = sorted(summaries, key=lambda text: "[/busy]" in text)
     assert "[/empty] 0 messages" in empty and "publisher_count=0" in empty, empty
     assert "discovery_wait_s=" in empty and "discovery_wait_s=" in busy, summaries
-    assert 1 <= int(busy.split()[1]) <= 40, f"its window is 0.5 s, not the other topic's wait: {busy}"
+    assert 1 <= int(busy.split()[1]) <= 40, busy
 
 
 def test_choosing_qos_for_a_topic_leaves_the_default_profile_alone(manager, peer):
@@ -283,7 +262,7 @@ def test_choosing_qos_for_a_topic_leaves_the_default_profile_alone(manager, peer
 
 @pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True])
 def test_a_duration_that_would_never_end_is_refused(manager, bad):
-    topic = "/parameter_events"  # every node has it
+    topic = "/parameter_events"
     one = within(8.0, lambda: manager.subscribe_topic(topic, duration=bad))
     several = within(
         8.0, lambda: ExtendedROS2Manager(manager).subscribe_multiple_topics([{"name": topic, "duration": bad}])

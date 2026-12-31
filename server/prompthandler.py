@@ -29,13 +29,6 @@ class ArgSpec:
 
 @dataclass
 class BasePromptHandler:
-    """
-    Implement prompts by specifying:
-      - name, description
-      - args: list of ArgSpec
-      - messages_template: list of (role, text_template) tuples
-        where text_template can use `{var}` placeholders.
-    """
     namespace: str
     name: str
     description: str
@@ -59,7 +52,6 @@ class BasePromptHandler:
     def render(self, arguments: dict[str, str] | None) -> GetPromptResult:
         arguments = arguments or {}
 
-        # Validate required args + fill defaults for optional
         missing = [a.name for a in self.args if a.required and a.name not in arguments]
         if missing:
             raise ValueError(
@@ -71,7 +63,6 @@ class BasePromptHandler:
             if not a.required and a.name not in arguments and a.default is not None:
                 arguments[a.name] = a.default
 
-        # Render each message with simple str.format
         messages: list[PromptMessage] = []
         for role, template in self.messages_template:
             try:

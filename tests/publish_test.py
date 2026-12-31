@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -8,8 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""Publishing on real nodes: every name of a topic is stopped, no message gets lost, a stop is never held up."""
-
 import asyncio
 import itertools
 import json
@@ -50,8 +48,6 @@ _numbers = itertools.count()
 
 @pytest.fixture
 def serve(new_manager, monkeypatch):
-    """``serve(*ros_args)``: a manager that the tools use."""
-
     def start(*ros_args):
         manager = new_manager(*ros_args)
         monkeypatch.setattr(tools_ros2, "_ros_instance", manager)
@@ -74,9 +70,6 @@ def listen(start_ros):
 
 
 class Robot:
-    """A subscriber in its own process, so that it can be stopped, on a topic of its own: a killed one stays in the
-    graph for some seconds."""
-
     def __init__(self, reliability, out):
         self.topic = f"/publish_test/robot_{os.getpid()}_{next(_numbers)}"
         self._out = out
@@ -88,7 +81,7 @@ class Robot:
 
     def freeze(self):
         self.process.send_signal(signal.SIGSTOP)
-        os.waitpid(self.process.pid, os.WUNTRACED)  # returns once it has stopped
+        os.waitpid(self.process.pid, os.WUNTRACED)
 
 
 @pytest.fixture
@@ -99,7 +92,6 @@ def robot(tmp_path):
         bot = Robot(reliability, tmp_path / f"received_{len(robots)}")
         robots.append(bot)
         probe = manager.node.create_publisher(String, bot.topic, 10)
-        # Until a message really arrives: each side has to discover the other.
         wait_for(lambda: probe.publish(String(data="ready")) or "ready" in bot._out.read_text(), "the robot listens", 30)
         manager.node.destroy_publisher(probe)
         return bot
@@ -125,14 +117,13 @@ async def arrived(listener, data, count=5):
 
 
 async def assert_silent(listener, data):
-    await listener.pump(0.3)  # what was on the wire already
+    await listener.pump(0.3)
     before = listener.received.count(data)
     await listener.pump(0.5)
     assert listener.received.count(data) == before, f"'{data}' is still being published"
 
 
 def on_new_publisher(manager, monkeypatch, change):
-    """Call ``change(publisher, qos)`` on every publisher the server's node creates."""
     create = manager.node.create_publisher
 
     def creating(msg_type, topic, qos):
@@ -141,9 +132,6 @@ def on_new_publisher(manager, monkeypatch, change):
         return publisher
 
     monkeypatch.setattr(manager.node, "create_publisher", creating)
-
-
-# --- stopping a timed publish -----------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -172,7 +160,6 @@ def test_a_stop_under_another_name_stops_the_timed_publish(serve, listen, drive_
         await arrived(listener, "moving")
         answer = await publish(stop_name, cancel_active_publish=cancel)
         assert answer["status"] == ("cancel_requested" if cancel else "published"), answer
-        # The stopped call still gets a result: a cancelled request would get no reply.
         result = await asyncio.wait_for(driving, 2.0)
         await assert_silent(listener, "moving")
         return result
@@ -202,8 +189,8 @@ def test_several_topics_stop_one_by_one_and_all_at_once_when_cancelled(serve, li
             await arrived(listener, "moving")
         await publish(names[0])
         await assert_silent(arm, "moving")
-        for listener in (base, head):  # the others drive on
-            await listener.pump(0.3)  # what was on the wire already
+        for listener in (base, head):
+            await listener.pump(0.3)
             await arrived(listener, "moving", listener.received.count("moving") + 5)
         driving.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -239,7 +226,7 @@ def test_timed_publishes_on_different_topics_run_at_the_same_time(serve, listen)
         drives = [drive("/publish_test/left"), drive("/publish_test/right")]
         for listener in listeners:
             await arrived(listener, "moving")
-        assert not any(driving.done() for driving in drives), "one timed publish waited for the other"
+        assert not any(driving.done() for driving in drives)
         for driving in drives:
             driving.cancel()
         await asyncio.gather(*drives, return_exceptions=True)
@@ -264,9 +251,6 @@ def test_a_cancelled_request_stops_publishing(serve, listen):
     asyncio.run(scenario())
 
 
-# --- acknowledgment of reliable subscribers ---------------------------------------------------------
-
-
 def test_the_publisher_is_removed_only_after_the_acknowledgment(manager, robot, monkeypatch):
     bot = robot(manager, "RELIABLE")
     events = []
@@ -286,7 +270,7 @@ def test_the_publisher_is_removed_only_after_the_acknowledgment(manager, robot, 
     assert (events[0], events[-1], set(events[1:-1])) == ("publish", "destroy", {"wait"}), events
     wait_for(lambda: bot.received() == ["stop"], "the message arrived")
 
-    events.clear()  # a timed publish does not wait for an acknowledgment
+    events.clear()
     asyncio.run(manager.publish_to_topic(bot.topic, STRING, {"data": "tick"}, frequency=20.0, duration=0.1))
     assert "publish" in events and "wait" not in events, events
 
@@ -316,7 +300,7 @@ def test_a_missing_acknowledgment_ends_with_a_warning_and_holds_up_nobody(serve,
         waiting = asyncio.create_task(publish(bot.topic))
         await asyncio.sleep(0.1)
         other = await asyncio.wait_for(publish("/publish_test/other"), 5.0)
-        assert other["status"] == "published" and not waiting.done(), "the wait blocked the event loop"
+        assert other["status"] == "published" and not waiting.done()
         return await asyncio.wait_for(waiting, 15.0), time.monotonic() - start
 
     result, took = asyncio.run(scenario())
@@ -332,7 +316,7 @@ def test_a_request_cancelled_during_the_wait_removes_its_publisher(manager, robo
 
     async def scenario():
         task = asyncio.create_task(manager.publish_to_topic(bot.topic, STRING, {"data": "stop"}))
-        await asyncio.sleep(0)  # it has published and now waits
+        await asyncio.sleep(0)
         assert not task.done()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -340,9 +324,6 @@ def test_a_request_cancelled_during_the_wait_removes_its_publisher(manager, robo
 
     asyncio.run(scenario())
     assert not [p for p in manager.node.publishers if p.topic_name == bot.topic]
-
-
-# --- QoS of the subscribers --------------------------------------------------------------------------
 
 
 @pytest.mark.parametrize(
@@ -373,11 +354,7 @@ def test_the_subscribers_qos_is_adopted_without_a_temporary_node(manager, listen
         await arrived(listener, "one", 1)
 
     asyncio.run(scenario())
-    assert profiles == [(reliability, durability)] * 2
-    assert nodes == [], "a publish created a node"
-
-
-# --- best-effort subscribers --------------------------------------------------------------------------
+    assert profiles == [(reliability, durability)] * 2 and nodes == []
 
 
 def test_single_messages_reach_a_best_effort_subscriber(serve, robot):
@@ -393,7 +370,6 @@ def test_single_messages_reach_a_best_effort_subscriber(serve, robot):
 
 
 def test_a_best_effort_publisher_lives_before_and_after_its_message(manager, listen, monkeypatch):
-    """The loss is rare and depends on the machine, so the pauses themselves are checked."""
     topic = "/publish_test/pauses"
     listen(topic, BEST_EFFORT)
     wait_for(lambda: manager.node.get_subscriptions_info_by_topic(topic), "the subscriber is discovered")
@@ -416,7 +392,6 @@ def test_a_best_effort_publisher_lives_before_and_after_its_message(manager, lis
 
 @pytest.mark.parametrize("timing", [{}, {"frequency": 20, "duration": 0.1}], ids=["single_stop", "timed_stop"])
 def test_a_stop_never_waits_behind_the_messages_of_others(serve, listen, monkeypatch, timing):
-    """Each of the others pauses 0.1 s. Measured where it is sent: a best-effort message may get lost."""
     manager = serve()
     topic = "/publish_test/busy"
     listen(topic, BEST_EFFORT)
@@ -437,5 +412,5 @@ def test_a_stop_never_waits_behind_the_messages_of_others(serve, listen, monkeyp
         return start, await asyncio.wait_for(asyncio.gather(stop, *others), 20.0)
 
     start, answers = asyncio.run(scenario())
-    assert sent["stop"] - start < 1.5, "the stop waited for the others"
+    assert sent["stop"] - start < 1.5
     assert all(answer["status"] == "published" for answer in answers), answers

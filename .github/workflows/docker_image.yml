@@ -1,331 +1,146 @@
-name: Docker images build and push
-
-# Tag scheme and modes: see scripts/plan_images.py (what to build and tag) and scripts/publish.sh
-# (registry side), plus the README "Docker image tags" section. In short:
-#   :<distro>         latest release, rebuilt weekly on fresh base images   (moves)
-#   :<distro>-<rel>   that release, e.g. jazzy-2610 or jazzy-2610.1         (never moves)
-#   :<distro>-main    main branch, merged but not yet released              (every merge)
-#   :latest           newest LTS (.github/distros.json "latest")            (with :<distro>)
-# Rolling (experimental) gets floating tags only. Every tag also has -amd64 / -arm64 variants.
-#
-# Every image that is pushed is the exact image that passed the smoke test: each job builds once
-# (--load), tests that image, then pushes it. amd64 and arm64 both build natively on GitHub-hosted
-# runners (ubuntu-latest, ubuntu-24.04-arm) and both get the full end-to-end smoke test.
+name: Docker images
 
 on:
   pull_request:
-    branches:
-      - main
-      - dev
-      - 'stabilization/**'
+    branches: [dev, main, 'stabilization/**']
   push:
-    branches:
-      - main
-    # A release tag (YYMM or YYMM.N, see release.yml) publishes immutable <distro>-<release> images and,
-    # when it is the newest release, moves the floating <distro> tags to it.
-    tags:
-      # No '+' or '*': their GitHub glob meaning is easy to misread. Two digits allow .1 to .99.
-      - '[0-9][0-9][0-9][0-9]'
-      - '[0-9][0-9][0-9][0-9].[1-9]'
-      - '[0-9][0-9][0-9][0-9].[1-9][0-9]'
-  workflow_dispatch:
-    inputs:
-      release:
-        description: >-
-          Existing release tag (e.g. 2610 or 2610.1) to publish as <distro>-<release> (+ <distro> if it is
-          the newest release). Leave empty to publish <distro>-main; then run it on main.
-        required: false
-        default: ''
-  # Weekly: rebuild the latest release on fresh base images (security updates) and move only the
-  # floating tags. Immutable tags are never rebuilt.
+    branches: [main]
+    tags: ['[0-9][0-9][0-9][0-9]', '[0-9][0-9][0-9][0-9].[1-9]', '[0-9][0-9][0-9][0-9].[1-9][0-9]']
   schedule:
-    - cron: '0 4 * * 0'
+    - cron: '0 4 * * 0' # rebuild the latest release on current base images
 
 permissions:
   contents: read
 
-# Runs that move the floating tags (release, weekly refresh) are serialized in one group, so a
-# refresh that started before a new release can never move :<distro> back to the older one.
-# Pull requests cancel their own superseded runs.
 concurrency:
-  group: >-
-    docker-${{ github.event_name == 'pull_request' && format('pr-{0}', github.ref)
-    || ((github.event_name == 'schedule' || github.ref_type == 'tag'
-         || (github.event_name == 'workflow_dispatch' && inputs.release != '')) && 'floating-tags'
-    || github.ref) }}
+  # Releases and the weekly rebuild move the same tags, so they never overlap.
+  group: docker-${{ (github.event_name == 'schedule' || github.ref_type == 'tag') && 'release' || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REPO: ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp
 
 jobs:
   plan:
-    name: Plan images and tags
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 10
     outputs:
-      mode: ${{ steps.plan.outputs.mode }}
       ref: ${{ steps.plan.outputs.ref }}
-      sha: ${{ steps.plan.outputs.sha }}
-      release: ${{ steps.plan.outputs.release }}
-      has_work: ${{ steps.plan.outputs.has_work }}
-      matrix: ${{ steps.plan.outputs.matrix }}
+      suffixes: ${{ steps.plan.outputs.suffixes }} # tags to push are <distro><suffix>, "." is no suffix
     steps:
-      - name: Checkout repository (with tags)
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
-
-      - name: Plan
-        id: plan
-        env:
-          # Reaches the planner through env only, never interpolated into a script.
-          INPUT_RELEASE: ${{ inputs.release }}
-        run: python3 scripts/plan_images.py
-
-      - name: Log in to Docker Hub
-        if: steps.plan.outputs.immutable != ''
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Refuse to overwrite immutable release tags
-        if: steps.plan.outputs.immutable != ''
-        env:
-          REPO: ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp
-          IMMUTABLE: ${{ steps.plan.outputs.immutable }}
+          persist-credentials: false
+      - id: plan
         run: |
-          read -ra tag_list <<<"$IMMUTABLE"
-          scripts/publish.sh check-immutable "$REPO" "${tag_list[@]}"
+          newest=$(git tag --merged origin/main | grep -E '^[0-9]{4}(\.[1-9][0-9]?)?$' | sort -V | tail -1)
+          ref=$GITHUB_SHA suffixes=
+          fail() { echo "::error::$1"; exit 1; }
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF_TYPE" in
+            push:branch) suffixes=-main ;;
+            schedule:*) ref=$newest suffixes=. want=200 ;;
+            push:tag)
+              ref=$GITHUB_REF_NAME suffixes=-$ref want=404
+              git merge-base --is-ancestor HEAD origin/main || fail "$ref is not on main"
+              [ "$ref" != "$newest" ] || suffixes="$suffixes ."
+              ;;
+          esac
+          if [ "$ref" != "$GITHUB_SHA" ]; then
+            git show "$ref:pyproject.toml" | grep -Fqx "version = \"$ref\"" || fail "$ref is not the version in its pyproject.toml"
+            # A release must not be on Docker Hub yet; the weekly rebuild needs one that is.
+            for distro in humble jazzy lyrical; do
+              status=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$REPO/tags/$distro-$ref") || true
+              [ "$status" = "$want" ] || fail "$distro-$ref: Docker Hub says HTTP $status, expected $want"
+            done
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "suffixes=$suffixes" >> "$GITHUB_OUTPUT"
 
-  # Pull requests: build every distro and run the end-to-end smoke test. Nothing is pushed.
-  build_image:
-    name: Build + smoke (${{ matrix.distro }})
+  build:
     needs: plan
-    if: github.event_name == 'pull_request' && needs.plan.outputs.mode == 'test'
-    runs-on: ubuntu-latest
+    name: build (${{ matrix.distro }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 90
-    # Rolling can break in place: best-effort, never fails the run or cancels the LTS builds.
-    continue-on-error: ${{ matrix.experimental }}
+    continue-on-error: ${{ matrix.distro == 'rolling' }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Docker build (${{ matrix.distro }})
-        env:
-          DISTRO: ${{ matrix.distro }}
-        run: docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO" .
-
-      - name: ROS 2 type support smoke test (${{ matrix.distro }})
-        run: scripts/smoke_e2e.sh --type-support-only ros2_mcp
-
-      - name: End-to-end smoke, every shipped RMW (${{ matrix.distro }})
-        run: scripts/smoke_e2e.sh ros2_mcp
-
-  # The same on a native arm64 runner, so arm64 is proven before anything is merged.
-  build_image_arm64:
-    name: Build + smoke ARM64 (${{ matrix.distro }})
-    needs: plan
-    if: github.event_name == 'pull_request' && needs.plan.outputs.mode == 'test'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    continue-on-error: ${{ matrix.experimental }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Docker build (${{ matrix.distro }}, arm64)
-        env:
-          DISTRO: ${{ matrix.distro }}
-        run: docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO" .
-
-      - name: ROS 2 type support smoke test (${{ matrix.distro }}, arm64)
-        run: scripts/smoke_e2e.sh --type-support-only ros2_mcp
-
-      - name: End-to-end smoke, every shipped RMW (${{ matrix.distro }}, arm64)
-        run: scripts/smoke_e2e.sh ros2_mcp
-
-  # The publish jobs never run for pull requests, whatever the planner says: on a pull request
-  # the planner is the pull request's own code.
-  build_and_push_amd64:
-    name: Build + smoke + push AMD64 (${{ matrix.distro }})
-    needs: plan
-    if: >-
-      github.event_name != 'pull_request'
-      && needs.plan.outputs.mode != 'test' && needs.plan.outputs.has_work == 'true'
-    runs-on: ubuntu-latest
-    timeout-minutes: 90
-    continue-on-error: ${{ matrix.experimental }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix:
+        distro: [humble, jazzy, lyrical, rolling]
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
     env:
-      # Unique per distro and run: jobs sharing a Docker daemon can never swap each other's image.
-      LOCAL_IMAGE: ros2_mcp_amd64:${{ matrix.distro }}-${{ github.run_id }}
+      DISTRO: ${{ matrix.distro }}
+      SUFFIXES: ${{ needs.plan.outputs.suffixes }}
     steps:
-      # The publishing scripts come from this workflow's commit, the source from the ref being
-      # published (an older release may predate the scripts).
-      - name: Checkout publishing scripts
-        uses: actions/checkout@v5
-        with:
-          path: ci
-
-      - name: Checkout the ref being published
-        uses: actions/checkout@v5
+      - uses: actions/checkout@v5
         with:
           ref: ${{ needs.plan.outputs.ref }}
-          path: src
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
-
-      - name: Build (${{ matrix.distro }})
-        env:
-          DISTRO: ${{ matrix.distro }}
-          SHA: ${{ needs.plan.outputs.sha }}
-          RUN_ID: ${{ github.run_id }}
+          persist-credentials: false
+      - name: Build
+        run: >-
+          docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO"
+          --label org.opencontainers.image.revision="$(git rev-parse HEAD)" .
+      - name: Smoke test
         run: |
-          docker buildx build --pull --platform linux/amd64 --load -t "$LOCAL_IMAGE" \
-            --build-arg ROS_DISTRO="$DISTRO" \
-            --label "org.opencontainers.image.revision=$SHA" \
-            --label "io.github.wise-vision.ros2-mcp.run-id=$RUN_ID" src
-
-      # Nothing is published unless the image works against a live ROS 2 graph. Images of releases
-      # older than the smoke client only get the type-support check.
-      - name: Smoke test before publishing
-        run: |
-          ci/scripts/smoke_e2e.sh --type-support-only "$LOCAL_IMAGE"
-          if docker run --rm --entrypoint test "$LOCAL_IMAGE" -f /app/scripts/smoke_client.py; then
-            ci/scripts/smoke_e2e.sh "$LOCAL_IMAGE"
-          fi
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
+          for rmw in rmw_fastrtps_cpp rmw_cyclonedds_cpp rmw_zenoh_cpp; do
+            scripts/smoke_test.sh ros2_mcp "$rmw"
+          done
+      - if: github.event_name != 'pull_request'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Push the tested image as AMD64 (${{ matrix.tags }})
-        env:
-          REPO: ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp
-          TAGS: ${{ matrix.tags }}
-          RUN_ID: ${{ github.run_id }}
-          RELEASE: ${{ needs.plan.outputs.release }}
-          RELEASE_REMOTE: ${{ github.server_url }}/${{ github.repository }}
+      - name: Push the tested image
+        if: github.event_name != 'pull_request'
         run: |
-          read -ra tag_list <<<"$TAGS"
-          ci/scripts/publish.sh push "$REPO" "$LOCAL_IMAGE" amd64 "${tag_list[@]}"
+          suffix=${SUFFIXES%% *}
+          image=$REPO:$DISTRO${suffix#.}-$(dpkg --print-architecture)
+          docker tag ros2_mcp "$image"
+          docker push "$image"
 
-  # Native arm64 (GitHub-hosted, free for public repositories): same steps as amd64.
-  build_and_push_arm64:
-    name: Build + smoke + push ARM64 (${{ matrix.distro }})
-    needs: plan
-    if: >-
-      github.event_name != 'pull_request'
-      && needs.plan.outputs.mode != 'test' && needs.plan.outputs.has_work == 'true'
-    runs-on: ubuntu-24.04-arm
-    timeout-minutes: 90
-    continue-on-error: ${{ matrix.experimental }}
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
-    env:
-      # Unique per distro and run: jobs sharing a Docker daemon can never swap each other's image.
-      LOCAL_IMAGE: ros2_mcp_arm64:${{ matrix.distro }}-${{ github.run_id }}
-    steps:
-      - name: Checkout publishing scripts
-        uses: actions/checkout@v5
-        with:
-          path: ci
-
-      - name: Checkout the ref being published
-        uses: actions/checkout@v5
-        with:
-          ref: ${{ needs.plan.outputs.ref }}
-          path: src
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
-
-      - name: Build (${{ matrix.distro }})
-        env:
-          DISTRO: ${{ matrix.distro }}
-          SHA: ${{ needs.plan.outputs.sha }}
-          RUN_ID: ${{ github.run_id }}
-        run: |
-          docker buildx build --pull --platform linux/arm64 --load -t "$LOCAL_IMAGE" \
-            --build-arg ROS_DISTRO="$DISTRO" \
-            --label "org.opencontainers.image.revision=$SHA" \
-            --label "io.github.wise-vision.ros2-mcp.run-id=$RUN_ID" src
-
-      # Same gate as amd64: nothing is published unless the image works against a live graph.
-      - name: Smoke test before publishing
-        run: |
-          ci/scripts/smoke_e2e.sh --type-support-only "$LOCAL_IMAGE"
-          if docker run --rm --entrypoint test "$LOCAL_IMAGE" -f /app/scripts/smoke_client.py; then
-            ci/scripts/smoke_e2e.sh "$LOCAL_IMAGE"
-          fi
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Push the tested image as ARM64 (${{ matrix.tags }})
-        env:
-          REPO: ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp
-          TAGS: ${{ matrix.tags }}
-          RUN_ID: ${{ github.run_id }}
-          RELEASE: ${{ needs.plan.outputs.release }}
-          RELEASE_REMOTE: ${{ github.server_url }}/${{ github.repository }}
-        run: |
-          read -ra tag_list <<<"$TAGS"
-          ci/scripts/publish.sh push "$REPO" "$LOCAL_IMAGE" arm64 "${tag_list[@]}"
-
-  merge_manifests:
-    name: Multi-arch tags (${{ matrix.distro }})
-    needs: [plan, build_and_push_arm64, build_and_push_amd64]
-    # always(): one distro's failed build must not freeze every other distro's tags. Each leg
-    # merges only variants built by this run (publish.sh merge), so a failed distro stays red
-    # and is never filled in from an older image.
-    if: >-
-      always() && !cancelled() && needs.plan.result == 'success'
-      && github.event_name != 'pull_request'
-      && needs.plan.outputs.mode != 'test' && needs.plan.outputs.has_work == 'true'
+  merge:
+    needs: [plan, build]
+    if: github.event_name != 'pull_request'
+    name: merge (${{ matrix.distro }})
     runs-on: ubuntu-latest
     timeout-minutes: 15
-    continue-on-error: ${{ matrix.experimental }}
+    continue-on-error: ${{ matrix.distro == 'rolling' }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.plan.outputs.matrix) }}
+      matrix:
+        distro: [humble, jazzy, lyrical, rolling]
+    env:
+      DISTRO: ${{ matrix.distro }}
+      SUFFIXES: ${{ needs.plan.outputs.suffixes }}
     steps:
-      - name: Checkout publishing scripts
-        uses: actions/checkout@v5
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9  # v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f  # v3
-
-      # Only variants built by THIS run are merged, so a failed arch is never filled in from an
-      # older run's image; floating tags only if the release is still the newest (publish.sh).
-      - name: Merge AMD64 + ARM64 into each multi-arch tag
-        env:
-          REPO: ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp
-          TAGS: ${{ matrix.tags }}
-          RUN_ID: ${{ github.run_id }}
-          EXPERIMENTAL: ${{ matrix.experimental }}
-          RELEASE: ${{ needs.plan.outputs.release }}
-          RELEASE_REMOTE: ${{ github.server_url }}/${{ github.repository }}
+      - name: Create the multi-arch tags
         run: |
-          read -ra tag_list <<<"$TAGS"
-          scripts/publish.sh merge "$REPO" "$RUN_ID" "$EXPERIMENTAL" "${tag_list[@]}"
+          # Every tag is made from the images of the first one, so two releases never mix.
+          suffix=${SUFFIXES%% *}
+          image=$REPO:$DISTRO${suffix#.}
+          for suffix in $SUFFIXES; do
+            tag=$REPO:$DISTRO${suffix#.}
+            docker buildx imagetools create -t "$tag" "$image"-{amd64,arm64}
+            [ "$tag" = "$image" ] || for arch in amd64 arm64; do
+              docker buildx imagetools create -t "$tag-$arch" "$image-$arch"
+            done
+            [ "$DISTRO$suffix" != lyrical. ] || docker buildx imagetools create -t "$REPO:latest" "$tag"
+          done
+
+  release:
+    needs: merge
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --title "Release $GITHUB_REF_NAME" --generate-notes

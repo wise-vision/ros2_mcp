@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -8,10 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""The Viewer App's config: no caller-supplied value can end the inline <script> it is written into, and no
-MCP session is served the config another one set.
-"""
-
 import asyncio
 import gc
 import json
@@ -46,18 +42,13 @@ def _no_leftover_config():
 def test_topic_name_cannot_end_the_config_script(value):
     config = {"topicName": value, "plotFields": [value, "pose.x"]}
     html = ros2_viewer_app.get_viewer_html(config)
-    # What an HTML parser hands to JavaScript: up to the first "</script".
     start = html.index(PREFIX) + len(PREFIX)
     payload = html[start : re.compile(r"</script", re.IGNORECASE).search(html, start).start()]
-    assert payload.endswith(";")
-    assert json.loads(payload[:-1]) == config
-    # Any of these raw would let some HTML or JavaScript parser read the value as markup.
+    assert payload.endswith(";") and json.loads(payload[:-1]) == config
     assert not set("<>&\u2028\u2029") & set(payload)
 
 
 def test_reading_the_page_does_not_undo_a_newer_config(monkeypatch):
-    """resources/read runs on the event loop, the viewer tool in a worker thread. A read that
-    started before a tool call must not write the older config back."""
     ROS2ViewerApp().run_tool({"topic_name": "/old"})
     real_get = ros2_viewer_app.get_last_viewer_config
 
@@ -97,7 +88,7 @@ def test_two_real_mcp_sessions_keep_their_own_viewer_config():
 
     anyio.run(scenario)
     gc.collect()
-    assert not ros2_viewer_app._VIEWER_CONFIGS, "a closed session kept its config"
+    assert not ros2_viewer_app._VIEWER_CONFIGS
 
 
 def test_viewer_only_tools_are_marked_on_the_wire():

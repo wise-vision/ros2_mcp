@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 wisevision
+ * Copyright (C) 2026 wisevision
  *
  * SPDX-License-Identifier: MPL-2.0
  *
@@ -8,10 +8,6 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-// The life of the viewer's stream session. The viewer only says what it wants; one loop makes the server match,
-// one request at a time, so that starts and stops never overlap.
-
-/** The stream the user wants: `params` go to `ros2_stream_start`. */
 export interface Wanted {
   topic: string;
   view: "image" | "pointcloud" | "plot";
@@ -24,7 +20,6 @@ export interface StreamState {
   paused: boolean;
 }
 
-/** The parsed answer of a stream tool. */
 export interface Reply {
   session_id?: string;
   error?: string;
@@ -33,16 +28,13 @@ export interface Reply {
 }
 
 export interface StreamIO {
-  /** Call a tool. The request has been sent when this returns; it rejects if no answer comes. */
   call(tool: string, args: Record<string, unknown>): Promise<Reply>;
   nextFrame(poll: () => void): void;
   onState(state: StreamState): void;
   onFrame(frame: Reply, wanted: Wanted): void;
-  /** An error to show, or null when a new stream makes the last one obsolete. */
   onError(error: unknown): void;
 }
 
-/** A session the server holds and has not been asked to stop. */
 interface Session {
   id: string;
   wanted: Wanted;
@@ -56,10 +48,10 @@ const sameStream = (a: Wanted, b: Wanted | null) => a.topic === b?.topic && a.vi
 export function createStreamSession(io: StreamIO) {
   let wanted: Wanted | null = null;
   let session: Session | null = null;
-  let request: "starting" | "stopping" | null = null; // what the loop is waiting for
-  let abandon = () => {}; // releases the loop from that request
+  let request: "starting" | "stopping" | null = null;
+  let abandon = () => {};
   let busy = false;
-  let away = false; // hidden or unmounted: nothing may start
+  let away = false;
 
   const report = () =>
     io.onState({
@@ -68,7 +60,6 @@ export function createStreamSession(io: StreamIO) {
       paused: session?.paused ?? false,
     });
 
-  /** Ask the server to stop a session, a second time if the first does not succeed. */
   function requestStop(id: string): Promise<void> {
     const attempt = () =>
       io.call("ros2_stream_stop", { session_id: id }).then((reply) => {
@@ -77,7 +68,6 @@ export function createStreamSession(io: StreamIO) {
     return attempt().catch(attempt);
   }
 
-  /** Wait for a request. False if the page is left first: then its answer is no longer the loop's business. */
   const unlessLeft = (pending: Promise<unknown>) =>
     new Promise<boolean>((resolve) => {
       abandon = () => resolve(false);
@@ -86,7 +76,8 @@ export function createStreamSession(io: StreamIO) {
     });
 
   async function stop(id: string): Promise<void> {
-    session = null; // from here on, what it still answers is ignored
+    // Clear first so in-flight polls ignore late replies.
+    session = null;
     request = "stopping";
     const stopped = requestStop(id);
     report();
@@ -101,20 +92,19 @@ export function createStreamSession(io: StreamIO) {
     });
     report();
     if (!(await unlessLeft(started))) {
-      started.then(requestStop).catch(() => {}); // nobody's session: stop it when it answers
+      started.then(requestStop).catch(() => {});
       return;
     }
     try {
       session = { id: await started, wanted: goal, seq: 0, paused: false, polling: false };
       if (sameStream(goal, wanted)) io.onError(null);
     } catch (error) {
-      if (!sameStream(goal, wanted)) return; // no longer wanted: nothing to tell
+      if (!sameStream(goal, wanted)) return;
       wanted = null;
       io.onError(error);
     }
   }
 
-  /** The only place that starts and stops. After every answer it looks again at what is wanted now. */
   async function reconcile(): Promise<void> {
     busy = true;
     while (session ? !sameStream(session.wanted, wanted) : wanted) {
@@ -132,7 +122,6 @@ export function createStreamSession(io: StreamIO) {
     else reconcile();
   }
 
-  /** At most one poll loop per session; it ends with the session, or on pause. */
   async function poll(polled: Session): Promise<void> {
     if (polled.polling) return;
     polled.polling = true;
@@ -163,10 +152,9 @@ export function createStreamSession(io: StreamIO) {
     get wanted() {
       return wanted;
     },
-    /** Say what is wanted now. False if the page has been left: nothing may start then. */
     want(next: Wanted | null): boolean {
       if (away) return false;
-      if (next ? sameStream(next, wanted) : !wanted) return true; // nothing changes
+      if (next ? sameStream(next, wanted) : !wanted) return true;
       wanted = next;
       kick();
       return true;
@@ -177,7 +165,7 @@ export function createStreamSession(io: StreamIO) {
       if (!paused) poll(session);
       report();
     },
-    /** The viewer goes away: the stop is sent before this returns, as the page may die right after. */
+    // Dispatch stop synchronously before returning; pagehide/unload may kill the page right after.
     leave(): void {
       away = true;
       wanted = null;

@@ -1,5 +1,11 @@
-docs/
-.venv/
-venv/
-__pycache__/
-*.egg-info/
+# Allowlist: .git holds the CI job's token.
+*
+!LICENSE
+!README.md
+!pyproject.toml
+!uv.lock
+!scripts/run_server.sh
+!server
+**/__pycache__
+**/node_modules
+server/ui/ros2_viewer_app/index.html

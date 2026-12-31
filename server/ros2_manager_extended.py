@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -13,7 +13,7 @@ import asyncio
 import importlib
 from contextlib import ExitStack
 
-from .image_decode import open_compressed_image
+from .image_decode import IMAGE_MSG_TYPES, decode_image_messages
 from .ros2_manager import ROS2Manager, TopicReceiver, _duration_error, receive_topics
 from .timed_publish import run_registered_timed_publish, validate_timed_publish_args
 import time
@@ -26,7 +26,6 @@ import io
 from nav_msgs.msg import OccupancyGrid
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-from rclpy.qos import QoSDurabilityPolicy, QoSPresetProfiles, QoSReliabilityPolicy
 from rosidl_runtime_py.set_message import set_message_fields
 import math
 from sensor_msgs.msg import PointCloud2, PointField
@@ -47,8 +46,6 @@ class TopicPublishConfig(TypedDict):
 
 
 class ExtendedROS2Manager:
-    """Multi-topic pub/sub and image rendering (map, point cloud BEV) on top of ROS2Manager."""
-
     def __init__(self, base_manager: t.Optional[ROS2Manager] = None):
         if base_manager is None:
             from .tools_ros2 import get_ros
@@ -59,13 +56,6 @@ class ExtendedROS2Manager:
     def subscribe_multiple_topics(
         self, topic_configs: List[TopicSubscriptionConfig]
     ) -> dict:
-        """
-        Subscribes to multiple ROS2 topics concurrently.
-
-        :param topic_configs: List of dicts like:
-            {"name": str, "duration": float (optional), "message_limit": int (optional)}
-        :return: Dict mapping topic names to received messages and metadata
-        """
         subscriptions = []
         result = {}
 
@@ -94,7 +84,7 @@ class ExtendedROS2Manager:
                     duration = 5.0
 
                 if name not in topic_map or not topic_map[name]:
-                    result[name] = {"error": f"Topic not found or has no types"}
+                    result[name] = {"error": "Topic not found or has no types"}
                     continue
 
                 msg_type_str = topic_map[name][0]
@@ -124,74 +114,11 @@ class ExtendedROS2Manager:
             topic = subscription["topic"]
             msg_type_str = subscription["msg_type_str"]
             received = subscription["receiver"].received
-            if msg_type_str == "sensor_msgs/msg/Image":
-                # process images into base64 PNGs
-                images = []
-                for ros_msg in received:
-                    if ros_msg.encoding not in ("rgb8", "bgr8", "rgba8"):
-                        images.append(
-                            {"error": f"Unsupported encoding: {ros_msg.encoding}"}
-                        )
-                        continue
-
-                    try:
-                        if ros_msg.encoding == "rgba8":
-                            img_array = np.frombuffer(
-                                ros_msg.data, dtype=np.uint8
-                            ).reshape((ros_msg.height, ros_msg.width, 4))
-                            pil_img = PILImage.fromarray(img_array, mode="RGBA")
-                        else:
-                            img_array = np.frombuffer(
-                                ros_msg.data, dtype=np.uint8
-                            ).reshape((ros_msg.height, ros_msg.width, 3))
-                            if ros_msg.encoding == "bgr8":
-                                img_array = img_array[..., ::-1]  # Convert BGR to RGB
-                            pil_img = PILImage.fromarray(img_array, mode="RGB")
-
-                        buffer = io.BytesIO()
-                        pil_img.save(buffer, format="PNG")
-                        image_bytes = buffer.getvalue()
-
-                        images.append(
-                            {
-                                "type": "image",
-                                "data": base64.b64encode(image_bytes).decode("utf-8"),
-                                "mimeType": "image/png",
-                            }
-                        )
-                    except Exception as e:
-                        images.append({"error": f"Failed to process image: {str(e)}"})
-
-                result[topic] = {"count": len(received), "messages": images}
-
-            elif msg_type_str == "sensor_msgs/msg/CompressedImage":
-                # process compressed images (jpeg/png) into base64 PNGs
-                images = []
-                for ros_msg in received:
-                    try:
-                        # ros_msg.format is e.g. "jpeg" or "jpeg; quality=90"; the codec is
-                        # detected from the bytes (JPEG or PNG only), so it is not needed here.
-                        pil_img = open_compressed_image(ros_msg.data)
-                        if pil_img.mode not in ("RGB", "RGBA"):
-                            pil_img = pil_img.convert("RGB")
-
-                        buffer = io.BytesIO()
-                        pil_img.save(buffer, format="PNG")
-                        image_bytes = buffer.getvalue()
-
-                        images.append(
-                            {
-                                "type": "image",
-                                "data": base64.b64encode(image_bytes).decode("utf-8"),
-                                "mimeType": "image/png",
-                            }
-                        )
-                    except Exception as e:
-                        images.append(
-                            {"error": f"Failed to process compressed image: {str(e)}"}
-                        )
-
-                result[topic] = {"count": len(received), "messages": images}
+            if msg_type_str in IMAGE_MSG_TYPES:
+                result[topic] = {
+                    "count": len(received),
+                    "messages": decode_image_messages(msg_type_str, received),
+                }
             else:
                 result[topic] = {
                     "count": len(received),
@@ -209,12 +136,11 @@ class ExtendedROS2Manager:
     ) -> Dict[str, str]:
         results = {}
         base = self.base_manager
-        # Same registry as ros2_topic_publish: a newer publish on a topic stops its loop, see server/timed_publish.py.
         registry = base._timed_publish_registry
 
-        publishers = []  # publishers whose loops we must destroy at the end
+        publishers = []
         loop_tasks = []
-        signals = []  # (topic key, signal) of every loop
+        signals = []
         for config in configs:
             topic_name = config.get("topic_name")
             msg_type = config.get("message_type")
@@ -250,7 +176,7 @@ class ExtendedROS2Manager:
                 set_message_fields(msg_instance, data)
 
                 topic_key = registry.key_for(base.node, topic_name)
-                # Registered now, not when the task gets to run: a stop may come first.
+                # Register before task starts so a stop arriving first is not missed.
                 signal = registry.begin(topic_key)
                 signals.append((topic_key, signal))
                 task = asyncio.create_task(
@@ -276,15 +202,13 @@ class ExtendedROS2Manager:
                         pass
 
         try:
-            # gather cancels every loop at once when this request is cancelled.
             outcomes = await asyncio.gather(*(task for _, task in loop_tasks), return_exceptions=True)
             for (topic_name, _), outcome in zip(loop_tasks, outcomes):
                 if isinstance(outcome, Exception):
                     results[topic_name] = f"Failed to publish: {outcome}"
         finally:
-            # An error or a cancelled request must still destroy the publishers.
             for topic_key, signal in signals:
-                registry.end(topic_key, signal)  # a task cancelled before its first step never does
+                registry.end(topic_key, signal)  # task cancelled before first step never runs its own finally
             for pub in publishers:
                 try:
                     base.node.destroy_publisher(pub)

@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -15,8 +15,6 @@ from mcp.types import (
     Tool,
     TextContent,
     ImageContent,
-    EmbeddedResource,
-    LoggingLevel,
 )
 
 import json
@@ -26,8 +24,7 @@ from .timed_publish import MAX_PUBLISH_DURATION_SEC, MAX_PUBLISH_FREQUENCY_HZ
 from .toolhandler import ToolHandler
 
 _ros_extended: ExtendedROS2Manager | None = None
-# Tool handlers run concurrently in worker threads (server.call_tool uses
-# asyncio.to_thread), so first-call singleton creation can race: guard it.
+# Guard first-call singleton init across concurrent worker threads.
 _ros_extended_lock = threading.Lock()
 
 
