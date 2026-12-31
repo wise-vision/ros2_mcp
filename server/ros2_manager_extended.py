@@ -84,7 +84,7 @@ class ExtendedROS2Manager:
                     duration = 5.0
 
                 if name not in topic_map or not topic_map[name]:
-                    result[name] = {"error": f"Topic not found or has no types"}
+                    result[name] = {"error": "Topic not found or has no types"}
                     continue
 
                 msg_type_str = topic_map[name][0]

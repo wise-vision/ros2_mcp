@@ -1399,7 +1399,7 @@ class _MCPStreamSession:
                     )
                 return result
 
-        except Exception as e:
+        except Exception:
             return {"error": "Failed to publish message due to an internal error."}
         finally:
             if pub is not None:
