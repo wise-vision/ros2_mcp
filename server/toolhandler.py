@@ -38,11 +38,7 @@ class ToolHandler:
 async def execute_tool_handler(
     handler: ToolHandler, arguments: dict
 ) -> Sequence[TextContent | ImageContent | EmbeddedResource]:
-    """Dispatch one tool call.
-
-    Tools with ``run_tool_async`` (publishing) run on the event loop, in their request's task: they end when it is
-    cancelled, and a stop never waits for a free worker thread. The others block, so they run in a worker thread.
-    """
+    """Run async handlers on the event loop so cancellation/stops never wait for a worker thread."""
     run_async = getattr(handler, "run_tool_async", None)
     if run_async is not None:
         return await run_async(arguments)
