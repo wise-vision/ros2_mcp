@@ -66,39 +66,31 @@ Also included: four built-in [prompts](#-prompts), automatic QoS selection for t
 
 ## 🧭 Supported ROS 2 distributions
 
-| Distro | Ubuntu · Python | ROS EOL | Status | Tested in CI | Image tags (`wisevision/ros2_mcp`, amd64 + arm64) |
-|---|---|---|---|---|---|
-| **Lyrical Luth** | 26.04 · 3.14 | May 2031 | ✅ Supported (LTS) | Unit tests + end-to-end smoke | `:lyrical` · `:lyrical-<release>` · `:latest` |
-| **Jazzy Jalisco** | 24.04 · 3.12 | May 2029 | ✅ Supported (LTS) · default | Unit tests + end-to-end smoke | `:jazzy` · `:jazzy-<release>` |
-| **Humble Hawksbill** | 22.04 · 3.10 | May 2027 | ✅ Supported (LTS) | Unit tests + end-to-end smoke | `:humble` · `:humble-<release>` |
-| **Rolling Ridley** | 26.04 · 3.14 | rolling | 🧪 Experimental: tested, never blocks a release | Unit tests + end-to-end smoke (allowed to fail) | `:rolling` |
-| Kilted Kaiju | 24.04 · 3.12 | Dec 2026 | ❌ Not shipped (short-term release) | — | — |
+| Distro | Ubuntu · Python | ROS EOL | Status | Image tags (`wisevision/ros2_mcp`, amd64 + arm64) |
+|---|---|---|---|---|
+| **Lyrical Luth** | 26.04 · 3.14 | May 2031 | ✅ Supported (LTS) | `:lyrical` · `:lyrical-<release>` · `:latest` |
+| **Jazzy Jalisco** | 24.04 · 3.12 | May 2029 | ✅ Supported (LTS) · default | `:jazzy` · `:jazzy-<release>` |
+| **Humble Hawksbill** | 22.04 · 3.10 | May 2027 | ✅ Supported (LTS) | `:humble` · `:humble-<release>` |
+| **Rolling Ridley** | 26.04 · 3.14 | rolling | 🧪 Experimental (best-effort) | `:rolling` · `:rolling-main` |
+| Kilted Kaiju | 24.04 · 3.12 | Dec 2026 | ❌ Not shipped (short-term) | — |
 
-Every LTS distribution is supported for its whole ROS lifetime. Short-term releases are skipped: use the LTS before or after them. Rolling tracks the next LTS, so problems show up months before it ships. It can break in place, so its image is best-effort.
+Use the same ROS 2 distribution as your robot (ROS 2 nodes cannot talk across distributions). Every LTS is supported until its ROS EOL; short-term releases are skipped, and Rolling is best-effort. ROS 1 is not supported; Python 3.10+ is required. Lyrical and Rolling images are published from release `2612` on.
 
-**Tested in CI** means:
-- **Unit tests** run on every pull request and nightly, inside the official `ros:<distro>-ros-base` image.
-- **End-to-end smoke** runs on every pull request and before every image is published, including the weekly rebuild. It builds the Docker image and starts a real publisher in a second container. The server then runs over stdio in read-only mode and must find the topic, receive its messages and register no state-changing tool. This runs once for each RMW in the image: `rmw_fastrtps_cpp` (default), `rmw_cyclonedds_cpp` and `rmw_zenoh_cpp` (with a router). Run it yourself with `scripts/smoke_e2e.sh <image>`.
+Images include common message stacks (Nav2, MAVROS, MoveIt, ros2_control, vision_msgs) where released for that distro (skipped packages are listed in `/etc/ros2_mcp/skipped-packages`).
 
-The server must use the same distribution as your robot: ROS 2 does not support nodes talking across distributions. Message packages for common stacks (Nav2, MAVROS, MoveIt, ros2_control, vision_msgs) are in every image where the distro releases them. On Rolling, `nav2_msgs` is not released yet; the image lists what it skipped in `/etc/ros2_mcp/skipped-packages`.
-
-ROS 1 is not supported (the server uses `rclpy`). Python 3.10 or newer.
-
-Lyrical and Rolling images are published from release 2612 on.
+**Testing:** CI runs unit tests inside `ros:<distro>-ros-base` and end-to-end smoke tests against a live publisher container for `rmw_fastrtps_cpp`, `rmw_cyclonedds_cpp` and `rmw_zenoh_cpp` on both `amd64` and `arm64` before pushing. Run the smoke test locally with `scripts/smoke_test.sh <image> [rmw]`.
 
 ### 🏷️ Docker image tags
 
-Pick a tag by what you want to happen when we ship something new:
-
 | Tag | What it is | When it changes | Use it for |
 |---|---|---|---|
-| `:jazzy` (any distro) | The latest release for that distro | At each release, and weekly with security updates of the base image | **Most people.** Pin your robot's distro and get tested updates automatically |
-| `:jazzy-2612`, `:jazzy-2612.1` | That release, exactly | Never. We refuse to overwrite it | Reproducible setups: MCP catalogs, CI, fleets you roll out on your own schedule |
-| `:jazzy-main` | Merged but not yet released | Every merge to `main` | Trying a fix before it is released |
-| `:latest` | The newest LTS (`:lyrical`) | With `:lyrical` | Quick tries when you don't care about the distro. A robot needs its own distro |
-| `:rolling` | The latest release on Rolling | At each release and weekly. Best-effort | Rolling users. There is no frozen Rolling tag, because Rolling itself changes in place |
+| `:jazzy` (any LTS distro) | Latest release for that distro | Each release, plus weekly base-image rebuilds | Most users: match your robot's distro and get tested updates |
+| `:jazzy-2612`, `:jazzy-2612.1` | That exact release | Never (immutable) | Reproducible setups: catalogs, CI, staged fleet rollouts |
+| `:jazzy-main` | Latest `main` branch | Every merge to `main` | Testing unreleased fixes |
+| `:latest` | Newest LTS (`:lyrical`) | Whenever `:lyrical` moves | Quick tries when distro does not matter |
+| `:rolling` | Latest release on Rolling | Each release and weekly (best-effort) | Rolling users (no frozen release tags) |
 
-Every tag is multi-arch (amd64 + arm64). `-amd64` / `-arm64` variants exist for each, and are immutable too for release tags. Releases are cut whenever something user-visible lands, so `:<distro>` never lags far behind `main`. They are named `YYMM`; a second release in the same month is `YYMM.1`, `YYMM.2`, ... Nothing is published untested: amd64 and arm64 images are both built natively and both pass the end-to-end smoke test (a live ROS 2 graph on every shipped RMW). The pushed image is the exact image that was tested. For a bit-for-bit pin, use the digest: `wisevision/ros2_mcp@sha256:…`.
+Every tag is multi-arch (`amd64` + `arm64`; `-amd64` / `-arm64` tags exist for every tag except `:latest`). Releases use `YYMM` (or `YYMM.N` for same-month releases). For a bit-for-bit pin, use the digest (`wisevision/ros2_mcp@sha256:…`).
 
 ## 🆚 How it compares
 

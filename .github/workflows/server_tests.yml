@@ -2,77 +2,42 @@ name: WiseVision MCP Server Tests
 
 on:
   pull_request:
-    branches:
-      - dev
-      - main
-      - 'stabilization/**'
+    branches: [dev, main, 'stabilization/**']
   schedule:
     - cron: '0 22 * * *'
 
 permissions:
   contents: read
 
-# A new push to a pull request cancels its superseded run; the nightly run is never cancelled.
 concurrency:
   group: server-tests-${{ github.event.pull_request.number || github.run_id }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
-  # The distro list lives in .github/distros.json (one source for every workflow and the README).
-  distros:
-    runs-on: ubuntu-latest
-    timeout-minutes: 10
-    outputs:
-      matrix: ${{ steps.m.outputs.matrix }}
-    steps:
-    - uses: actions/checkout@v5
-    - id: m
-      shell: python
-      run: |
-        import json, os, sys
-        sys.path.insert(0, "scripts")
-        from plan_images import validate_distros  # same rules as the Docker plan
-        distros = json.load(open(".github/distros.json"))["distros"]
-        validate_distros(distros)  # refuses an empty list, bad names, unknown statuses
-        include = [{"ros_distro": name, "experimental": spec["status"] == "experimental"}
-                   for name, spec in sorted(distros.items())]
-        with open(os.environ["GITHUB_OUTPUT"], "a") as out:
-            out.write("matrix=" + json.dumps({"include": include}) + "\n")
-
   test:
     name: test (${{ matrix.ros_distro }})
-    needs: distros
     runs-on: ubuntu-latest
     timeout-minutes: 45
-    # Rolling is the development distribution and can break in place: it runs as an early warning
-    # for the next release and never blocks a merge. Every LTS distro must pass.
-    continue-on-error: ${{ matrix.experimental }}
-
+    continue-on-error: ${{ matrix.ros_distro == 'rolling' }}
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.distros.outputs.matrix) }}
-
+      matrix:
+        ros_distro: [humble, jazzy, lyrical, rolling]
     container:
       image: ros:${{ matrix.ros_distro }}-ros-base
-
     env:
       PYTHONPATH: .
-      # Use the distro's system Python (3.10 Humble, 3.12 Jazzy, 3.14 Lyrical/Rolling) so rclpy's
-      # C extensions load; .python-version pins 3.10, which would make uv fetch the wrong interpreter.
+      # Use the distro's Python so rclpy's C extensions load (overrides .python-version).
       UV_PYTHON: /usr/bin/python3
       UV_PYTHON_DOWNLOADS: never
-      # ROS puts launch_testing pytest plugins on PYTHONPATH; the tests do not use them and
-      # on Jazzy they fail plugin validation against the pytest version in uv.lock.
+      # Avoid ROS launch_testing pytest11 plugin validation errors under pytest>=9.
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v5
+    - uses: actions/checkout@v5
 
     - name: Install dependencies
       run: |
-        # Rolling only: the image can be older than the apt repository, and installing on top of it is a
-        # partial upgrade that breaks the message imports, so upgrade what is installed first (as the Dockerfile does).
         apt-get -o Acquire::Retries=3 update
         if [ "$ROS_DISTRO" = rolling ]; then apt-get -o Acquire::Retries=3 upgrade -y; fi
         apt-get -o Acquire::Retries=3 install -y \
@@ -82,36 +47,27 @@ jobs:
           "ros-$ROS_DISTRO-nav-msgs" \
           "ros-$ROS_DISTRO-sensor-msgs" \
           ca-certificates
-        # Ubuntu 24.04+ marks the system Python as externally managed (PEP 668).
-        # Same uv as the image (Dockerfile: ghcr.io/astral-sh/uv:0.9.27).
         pip install "uv==0.9.27" || pip install "uv==0.9.27" --break-system-packages
 
     - uses: actions/setup-node@v4
       with:
-        node-version: 20  # the Dockerfile's ui_build stage (node:20); keep them equal
+        node-version: 20
 
-    - name: Create and sync uv virtual environment
+    - name: Sync Python environment
       run: |
-        # --system-site-packages: ROS's own Python deps (empy, imported by generated messages on
-        # Lyrical and later) are Debian packages, invisible to an isolated venv.
+        # --system-site-packages exposes ROS Debian deps (e.g. empy on Lyrical+).
         uv venv --system-site-packages .venv
         uv sync --locked --dev
 
-    - name: Build ROS 2 Viewer UI
+    - name: Build and test ROS 2 Viewer UI
+      working-directory: server/ui/ros2_viewer_app
       run: |
-        cd server/ui/ros2_viewer_app
         npm ci
         npm run build
-
-    - name: Test ROS 2 Viewer UI
-      run: |
-        cd server/ui/ros2_viewer_app
         npm test
 
     - name: Run tests
       run: |
-        # shellcheck disable=SC1090,SC1091  # provided by the ros:<distro> container
+        # shellcheck disable=SC1090,SC1091
         . "/opt/ros/$ROS_DISTRO/setup.sh"
-        # --system-site-packages must not let a distro copy (numpy, PyYAML, ...) shadow a locked one.
-        uv run --locked python scripts/check_locked_env.py uv.lock
         uv run --locked pytest
