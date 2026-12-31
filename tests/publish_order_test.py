@@ -111,6 +111,9 @@ async def _run(seed, topic, log):
 
 
 def _violations(kinds, answers, log):
+    # Once a call has started, nothing older is published (a message still pausing goes out first).
+    # A withdrawn request publishes nothing more; any other single message goes out exactly once.
+    # A cancel right after a drive reports was_active.
     newest, withdrawn, published = -1, set(), []
     for event, number in log:
         if event == "started":
