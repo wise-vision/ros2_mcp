@@ -74,25 +74,9 @@ def _session_key() -> object:
         return _NO_SESSION
 
 
-def _set_last_viewer_config(config: dict | None) -> None:
-    key = _session_key()
-    if config:
-        _VIEWER_CONFIGS[key] = deepcopy(config)
-    else:
-        _VIEWER_CONFIGS.pop(key, None)
-
-
 def get_last_viewer_config() -> dict | None:
     config = _VIEWER_CONFIGS.get(_session_key())
     return deepcopy(config) if config else None
-
-
-def _reset_viewer_configs() -> None:
-    _VIEWER_CONFIGS.clear()
-
-
-def _stored_config_count() -> int:
-    return len(_VIEWER_CONFIGS)
 
 
 def _render_viewer_html(config: dict) -> str | None:
@@ -114,7 +98,7 @@ def get_viewer_html(config: dict | None = None) -> str:
     html = _render_viewer_html(config) if config else None
     if html is None:
         return _read_viewer_html()
-    _set_last_viewer_config(config)
+    _VIEWER_CONFIGS[_session_key()] = deepcopy(config)
     return html
 
 
@@ -123,6 +107,3 @@ def get_viewer_html_with_last_config() -> str:
     # event loop while ros2_viewer_app runs in a worker thread.
     config = get_last_viewer_config()
     return (_render_viewer_html(config) if config else None) or _read_viewer_html()
-
-
-ROS2_VIEWER_APP_HTML = _read_viewer_html()

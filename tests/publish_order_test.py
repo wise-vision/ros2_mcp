@@ -8,28 +8,19 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""The newest call on a topic wins, whatever the order and timing of the calls.
-
-Random sequences of publishes, timed publishes (one or several topics), cancels and withdrawn requests go through the
-real tools; only the ROS publishers are fakes that write down who published when. The rules, for calls on one topic:
-
-1. once a call has started or published, nothing of an older call is published any more (an older single message that
-   was still pausing goes out first);
-2. a withdrawn request publishes nothing from that moment on;
-3. a single message that was not withdrawn is published exactly once;
-4. a cancel says ``was_active`` when the call before it was a drive, and nobody is left registered at the end.
-"""
+"""The newest call on a topic wins, whatever the order and timing of publishes, cancels and withdrawn requests."""
 
 import asyncio
 import json
 import random
+import time
+from types import SimpleNamespace
 
 import pytest
-import rclpy
 
 from server import ros2_manager as rm
 from server import server as srv
-from server import tools_ros2, tools_ros2_extended
+from server import timed_publish, tools_ros2, tools_ros2_extended
 
 FLOAT = "std_msgs/msg/Float64"
 SEQUENCES = 400
@@ -53,10 +44,12 @@ class FakePublisher:
 
 
 @pytest.fixture
-def world(monkeypatch):
-    if rclpy.ok():
-        rclpy.shutdown()
-    rclpy.init()
+def world(start_ros, monkeypatch):
+    # monkeypatch is undone before the shutdown of start_ros: from Lyrical on, that destroys publishers until none is
+    # left, which a fake never achieves.
+    start_ros()
+    # Without time.sleep: a loop that blocked the server would otherwise take hours to fail here.
+    monkeypatch.setattr(timed_publish, "time", SimpleNamespace(monotonic=time.monotonic))
     monkeypatch.setenv("MCP_ROS_DISCOVERY_WARMUP", "false")
     monkeypatch.setattr(tools_ros2, "_ros_instance", None)
     monkeypatch.setattr(tools_ros2_extended, "_ros_extended", None)
@@ -75,10 +68,7 @@ def world(monkeypatch):
     monkeypatch.setattr(manager.node, "create_publisher", create)
     monkeypatch.setattr(manager.node, "destroy_publisher", destroy)
     monkeypatch.setattr(manager, "_best_effort_subscribers", lambda topic: int("best_effort" in topic))
-    yield manager, logs, publishers
-    # Before the shutdown: from Lyrical on it destroys publishers until none is left, which a fake never achieves.
-    monkeypatch.undo()
-    rclpy.shutdown()
+    return manager, logs, publishers
 
 
 async def _call(name, args):
@@ -127,6 +117,14 @@ async def _run(seed, topic, log):
 
 
 def _violations(kinds, answers, log):
+    """The rules, for calls on one topic:
+
+    1. once a call has started or published, nothing of an older call is published any more (an older single message
+       that was still pausing goes out first);
+    2. a withdrawn request publishes nothing from that moment on;
+    3. a single message that was not withdrawn is published exactly once;
+    4. a cancel says ``was_active`` when the call before it was a drive, and nobody is left registered at the end.
+    """
     newest, withdrawn, published = -1, set(), []
     for event, number in log:
         if event == "started":
@@ -170,9 +168,13 @@ def test_the_newest_call_wins_in_any_order(world, reliability):
 
     async def scenario():
         results = []
+        start = time.monotonic()
         for first in range(0, SEQUENCES, 20):  # some at a time: the timing should stay roughly as asked for
+            assert time.monotonic() - start < 60, f"only {first} sequences in 60 s: publishing is far too slow"
             batch = [_run(seed, topics[seed], logs[topics[seed]]) for seed in range(first, min(first + 20, SEQUENCES))]
             results += await asyncio.gather(*batch)
+            if any(any(_violations(*result, logs[topics[seed]])) for seed, result in enumerate(results[first:], first)):
+                break  # broken code can take seconds per sequence: one failing batch is enough
         return results
 
     results = asyncio.run(scenario())

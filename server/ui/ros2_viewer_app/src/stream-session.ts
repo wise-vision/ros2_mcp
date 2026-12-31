@@ -40,7 +40,6 @@ export interface StreamIO {
   onFrame(frame: Reply, wanted: Wanted): void;
   /** An error to show, or null when a new stream makes the last one obsolete. */
   onError(error: unknown): void;
-  log(line: string): void;
 }
 
 /** A session the server holds and has not been asked to stop. */
@@ -107,10 +106,8 @@ export function createStreamSession(io: StreamIO) {
     }
     try {
       session = { id: await started, wanted: goal, seq: 0, paused: false, polling: false };
-      io.log(`Streaming session: ${session.id}`);
       if (sameStream(goal, wanted)) io.onError(null);
     } catch (error) {
-      io.log(`Stream start failed: ${error instanceof Error ? error.message : JSON.stringify(error)}`);
       if (!sameStream(goal, wanted)) return; // no longer wanted: nothing to tell
       wanted = null;
       io.onError(error);
@@ -144,7 +141,6 @@ export function createStreamSession(io: StreamIO) {
         const reply = await io.call("ros2_stream_next", { session_id: polled.id, after_seq: polled.seq });
         if (polled !== session) return;
         if (reply.error) {
-          io.log(`Stream error: ${reply.error}`);
           io.onError(reply.error);
           wanted = null;
           kick();
@@ -156,7 +152,6 @@ export function createStreamSession(io: StreamIO) {
         }
       } catch (error) {
         if (polled !== session) return;
-        io.log("Polling failed.");
         io.onError(error);
       }
       await new Promise<void>((resolve) => io.nextFrame(resolve));

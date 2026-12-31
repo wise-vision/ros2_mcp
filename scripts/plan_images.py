@@ -8,49 +8,10 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""Decide which Docker images a workflow run builds and which tags it pushes.
+"""Decide which Docker images a workflow run builds and which tags it pushes (README "Docker image tags").
 
-Tag scheme (README "Docker image tags"):
-
-=====================  =========================================  ==========================
-tag                    contents                                   moves?
-=====================  =========================================  ==========================
-``<distro>``           latest release                             yes: each release + weekly
-                                                                  security rebuild
-``<distro>-<release>`` that release (``2610``, ``2610.1``)        never (refused if present)
-``<distro>-main``      main branch (merged, not yet released)     every merge to main
-``latest``             ``<latest distro>`` (newest LTS)           with ``<distro>``
-=====================  =========================================  ==========================
-
-Experimental distros (Rolling) get floating tags only: Rolling changes in place, so a frozen
-``rolling-<YYMM>`` image would soon stop talking to a current Rolling graph.
-
-Every tag is also published per architecture as ``<tag>-amd64`` / ``<tag>-arm64``.
-
-Modes, from the triggering event:
-
-- ``test``     pull_request: build + smoke test, push nothing.
-- ``main``     push to main (or a manual run on ``main`` without ``release``): ``<distro>-main``.
-               A manual run on any other branch is refused: ``-main`` means the main branch.
-- ``release``  push of a release tag, or a manual run with ``release``: immutable
-               ``<distro>-<release>``, plus the floating ``<distro>`` (+ ``latest``) only when it
-               is the newest release. Backfilling an older release never moves floating tags.
-
-Release tags are ``YYMM`` (``2610``) or, for another release in the same month, ``YYMM.N``
-with N from 1 to 99 (``2610.1``, ``2610.2``, ...). They order numerically: 2610 < 2610.1 < 2610.10 < 2611. A release
-whose source carries ``.github/distros.json`` must also carry that version in ``server.json`` and
-``pyproject.toml`` (release prep bumps both before tagging): the plan fails before anything builds
-otherwise, so neither the registry metadata nor the generated docs can claim a version the image is
-not.
-- ``refresh``  weekly schedule: rebuild the latest release on fresh base images and move only
-               the floating tags. Immutable tags are never rebuilt.
-
-The distro list is read from ``.github/distros.json`` *at the ref being built*, so rebuilding an
-old release only builds the distros that release supported (releases before the file existed
-shipped Humble and Jazzy).
-
-As a CLI (in CI) it reads the event from the environment, inspects the git checkout and writes
-``mode``, ``ref``, ``release``, ``has_work``, ``immutable`` and ``matrix`` to ``$GITHUB_OUTPUT``.
+Refuses releases that are malformed, untagged, off main or not bumped in pyproject.toml/server.json.
+In CI it reads the event from the environment and writes the plan to ``$GITHUB_OUTPUT``.
 """
 
 from __future__ import annotations

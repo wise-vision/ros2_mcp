@@ -218,7 +218,7 @@ def test_subscribe_topic_import_fail(mock_node_cls, mock_import):
     manager = ROS2Manager()
     manager.node = mock_node
 
-    result = manager.subscribe_topic("/chatter", "std_msgs/msg/String")
+    result = manager.subscribe_topic("/chatter")
     assert "error" in result
     assert "Failed to import" in result["error"]
 

@@ -8,33 +8,23 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-# Registry side of publishing Docker images. .github/workflows/docker_image.yml calls it, and it
-# runs unchanged against any registry (a local `registry:2` container works), so the publish path
-# can be rehearsed before it ever touches Docker Hub.
+# Registry side of publishing Docker images, called by .github/workflows/docker_image.yml. It runs
+# unchanged against a local `registry:2`, so publishing can be rehearsed. A registry that cannot
+# answer always fails: "could not check" must never read as "free" or "absent".
 #
 #   publish.sh check-immutable <repo> <tag>...
-#       Fail if <tag>, <tag>-amd64 or <tag>-arm64 already exists. A registry error fails too:
-#       "could not check" must never read as "free".
+#       Fail if <tag>, <tag>-amd64 or <tag>-arm64 already exists.
 #   publish.sh push <repo> <local-image> <arch> <tag>...
-#       Push the local image, the exact one that was smoke-tested, as <tag>-<arch>. A release's
-#       immutable variant (<distro>-RELEASE-<arch>) that already exists is never pushed again:
-#       if THIS run (RUN_ID) pushed it on an earlier attempt ("Re-run failed jobs"), it is kept
-#       as is; if another run did, the push fails.
+#       Push the smoke-tested local image as <tag>-<arch>. An existing release variant is kept if
+#       THIS run (RUN_ID) pushed it ("Re-run failed jobs"), otherwise the push fails.
 #   publish.sh merge <repo> <run-id> <experimental> <tag>...
-#       Create each multi-arch <tag> from <tag>-amd64 + <tag>-arm64, but only when both variants
-#       were built by this workflow run (label RUN_LABEL). Otherwise the arch whose build failed
-#       would silently be filled in from an older run. For an experimental distro that tag is
-#       skipped with a warning; for a supported one it is an error.
+#       Create multi-arch <tag> from <tag>-amd64 + <tag>-arm64, only if this run built both (label
+#       RUN_LABEL), so a failed arch is never filled in from an older image. Otherwise skip with a
+#       warning (experimental distro) or fail (supported).
 #
-# merge also creates a floating tag dropped by that check when both its variants carry this
-# run's label: this run already moved them, so the multi-arch tag must follow (the newer
-# release's run is serialized behind this one and cannot have published yet).
-#
-# push and merge, when RELEASE is set (release and refresh runs), first re-check against the live
-# tag list (git ls-remote RELEASE_REMOTE) that RELEASE is still the newest release. If a newer one
-# exists, they publish only RELEASE's own immutable tags (*-RELEASE) and leave every floating tag
-# alone. The plan was made when the run started; "Re-run failed jobs" on an older release reuses
-# that plan, and without this check it would move :<distro> back. An unreadable tag list fails.
+# With RELEASE set, push and merge re-check the live tag list (RELEASE_REMOTE): once a newer release
+# exists, only RELEASE's immutable tags are published, so a re-run cannot move :<distro> back.
+# merge still updates a floating tag whose two variants this run already moved.
 #
 # Images must be built with: --label "io.github.wise-vision.ros2-mcp.run-id=<run-id>".
 set -euo pipefail
@@ -45,7 +35,7 @@ die() { echo "::error::$*" >&2; exit 1; }
 
 RELEASE_RE='^[0-9]{4}([.][1-9][0-9]?)?$'   # same rule as scripts/plan_images.py
 
-# Print, space-separated, the tags that may be published now (see the header).
+# Print, space-separated, the tags that may be published now.
 publishable() {
   local release=${RELEASE:-} listing newest tag kept=()
   if [ -z "$release" ]; then

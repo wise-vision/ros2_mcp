@@ -56,7 +56,7 @@ if (typeof window !== "undefined") {
 const ANSWER_TIMEOUT_MS = 8000;
 const NO_ANSWER = { message: "Timeout waiting for host response." };
 
-/** The host's own bridge may have no time limit: a call that is never answered must fail here too. */
+/** A call that is never answered fails: the host, or its own bridge, may have no time limit. */
 function withTimeout(answer: Promise<unknown>): Promise<unknown> {
   return new Promise((resolve, reject) => {
     const timer = setTimeout(() => reject(NO_ANSWER), ANSWER_TIMEOUT_MS);
@@ -65,17 +65,12 @@ function withTimeout(answer: Promise<unknown>): Promise<unknown> {
 }
 
 function rpcRequest(method: string, params: Record<string, unknown>): Promise<unknown> {
-  return new Promise((resolve, reject) => {
-    const id = rpcId++;
+  const id = rpcId++;
+  const answer = new Promise((resolve, reject) => {
     pending.set(id, { resolve, reject });
     window.parent?.postMessage({ jsonrpc: "2.0", id, method, params }, "*");
-    setTimeout(() => {
-      if (pending.has(id)) {
-        pending.delete(id);
-        reject(NO_ANSWER);
-      }
-    }, ANSWER_TIMEOUT_MS);
   });
+  return withTimeout(answer).finally(() => pending.delete(id));
 }
 
 export async function callTool(name: string, args: Record<string, unknown> = {}): Promise<unknown> {

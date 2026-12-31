@@ -17,7 +17,7 @@ docker run --rm -v "$PWD":/ws -w /ws \
   ros:jazzy-ros-base bash -lc '
     set -e
     apt-get update -qq && apt-get install -y -qq python3-pip git \
-      ros-jazzy-example-interfaces ros-jazzy-mavros-msgs ros-jazzy-action-tutorials-interfaces
+      ros-jazzy-example-interfaces ros-jazzy-mavros-msgs
     pip install -q --break-system-packages uv
     uv sync --dev -q --python /usr/bin/python3
     . /opt/ros/jazzy/setup.sh

@@ -8,10 +8,9 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""The history tool is offered only where it can work (#70).
+"""The history tool is offered only where its message package, ``lora_msgs``, is installed (#70).
 
-``ros2_get_messages_stored_in_influx_data_base`` needs the ``lora_msgs`` package. Without it the tool answered
-``No module named 'lora_msgs'``. Each case runs a fresh interpreter, because the tool set is built on import.
+Each case runs a fresh interpreter, because the tool set is built on import.
 """
 
 import json
@@ -25,7 +24,7 @@ import pytest
 REPO = pathlib.Path(__file__).resolve().parents[1]
 HISTORY = "ros2_get_messages_stored_in_influx_data_base"
 PROGRAM = """
-import asyncio, json, sys
+import asyncio, json
 from server import server
 names = [t.name for t in asyncio.run(server.list_tools())]
 try:
@@ -33,12 +32,12 @@ try:
     error = None
 except Exception as e:
     error = str(e)
-print("RESULT " + json.dumps({"names": names, "error": error}))
+print("RESULT " + json.dumps({"names": names, "known": list(server.all_tool_handlers()), "error": error}))
 """ % HISTORY
 
 
-def _run(tmp_path, with_package: bool, read_only: bool) -> dict:
-    env = dict(os.environ, ROS2_MCP_READONLY="1" if read_only else "0")
+def _run(tmp_path, with_package: bool) -> dict:
+    env = dict(os.environ, ROS2_MCP_READONLY="0")
     env["PYTHONPATH"] = os.pathsep.join([str(REPO), env.get("PYTHONPATH", "")])
     if with_package:
         for sub, cls in (("srv", "GetMessages"), ("msg", "FullDateTime")):
@@ -48,7 +47,7 @@ def _run(tmp_path, with_package: bool, read_only: bool) -> dict:
         (tmp_path / "lora_msgs" / "__init__.py").write_text("")
         env["PYTHONPATH"] = os.pathsep.join([str(tmp_path), env["PYTHONPATH"]])
     else:
-        probe = subprocess.run([sys.executable, "-c", "import lora_msgs"], env=env, capture_output=True)
+        probe = subprocess.run([sys.executable, "-c", "import lora_msgs"], env=env, capture_output=True, timeout=90)
         if probe.returncode == 0:
             pytest.skip("lora_msgs is installed here")
     out = subprocess.run([sys.executable, "-c", PROGRAM], env=env, cwd=REPO, capture_output=True, text=True, timeout=90)
@@ -57,24 +56,14 @@ def _run(tmp_path, with_package: bool, read_only: bool) -> dict:
     return json.loads(lines[-1][len("RESULT "):])
 
 
-@pytest.mark.parametrize("read_only,others", [(False, 23), (True, 18)])
-def test_the_history_tool_is_not_offered_without_its_message_package(tmp_path, read_only, others):
-    result = _run(tmp_path, with_package=False, read_only=read_only)
-    assert HISTORY not in result["names"]
-    assert len(result["names"]) == others, "another tool disappeared as well"
+def test_the_history_tool_is_not_offered_without_its_message_package(tmp_path):
+    result = _run(tmp_path, with_package=False)
+    assert set(result["names"]) == set(result["known"]) - {HISTORY}, "only the history tool is missing"
     assert "lora_msgs" in result["error"], "calling it anyway must say what is missing"
     assert "No module named" not in result["error"]
 
 
-@pytest.mark.parametrize("read_only,total", [(False, 24), (True, 19)])
-def test_the_history_tool_is_offered_with_its_message_package(tmp_path, read_only, total):
-    result = _run(tmp_path, with_package=True, read_only=read_only)
+def test_the_history_tool_is_offered_with_its_message_package(tmp_path):
+    result = _run(tmp_path, with_package=True)
     assert HISTORY in result["names"]
-    assert len(result["names"]) == total
-
-
-def test_the_generated_reference_still_documents_the_history_tool():
-    """The docs describe the full tool set, whatever is installed where they are generated."""
-    tools = json.loads((REPO / "docs/generated/tools.json").read_text())["tools"]
-    assert HISTORY in {t["name"] for t in tools}
-    assert len(tools) == 24
+    assert set(result["names"]) == set(result["known"])

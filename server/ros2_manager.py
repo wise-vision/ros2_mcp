@@ -11,6 +11,7 @@
 
 import asyncio
 import rclpy
+from rclpy.duration import Duration as RclpyDuration
 from rclpy.node import Node
 from contextlib import ExitStack
 import importlib
@@ -45,6 +46,7 @@ from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSPresetProfiles
 from rclpy.qos import QoSReliabilityPolicy
 from rclpy.action import ActionClient
+from unique_identifier_msgs.msg import UUID
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
 from .image_decode import open_compressed_image
@@ -134,6 +136,12 @@ def _is_positive_finite(value) -> bool:
     return isinstance(value, numbers.Real) and not isinstance(value, bool) and 0 < value < math.inf
 
 
+def _duration_error(name: str, value) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not 0 <= value < math.inf:
+        return f"{name} must be a finite number of at least 0, got {value!r}."
+    return None
+
+
 def _fresh_default_qos() -> QoSProfile:
     """A copy of SYSTEM_DEFAULT that the caller may change: the preset itself is
     one object shared by the whole process."""
@@ -151,9 +159,8 @@ def _fresh_default_qos() -> QoSProfile:
     )
 
 
-# A best-effort message is sent once and never again. A publisher that has just been created is not connected on the
-# subscriber's side yet, and one that is destroyed right after publishing can take the message with it: 11 % (Fast DDS)
-# and 19 % (Cyclone DDS) of 200 messages were lost. With both pauses, none.
+# A best-effort message is sent only once. A new publisher needs a moment to connect, and one that is destroyed right
+# after publishing can take the message with it: without a pause on both sides, 11 to 19 % got lost.
 BEST_EFFORT_PAUSE_SEC = 0.1
 
 
@@ -165,10 +172,6 @@ async def _wait_for_acknowledgment(pub) -> bool:
     already out, so it must not turn into an error."""
 
     def acknowledged() -> bool:
-        # Imported here, not at module level: the host tests in scripts/tests
-        # load this module with a fixed list of stubbed rclpy submodules.
-        from rclpy.duration import Duration as RclpyDuration
-
         return bool(pub.wait_for_all_acked(RclpyDuration(seconds=0)))
 
     try:
@@ -378,9 +381,7 @@ class ROS2Manager:
         self._discovery_warmup_lock = threading.Lock()
         self._streams_lock = threading.Lock()
         self._streams: dict[str, "_MCPStreamSession"] = {}
-        # Running timed publish tasks per topic. Registry methods are only
-        # called from the server's event loop (the publish tools dispatch
-        # through ToolHandler.run_tool_async); see server/timed_publish.py.
+        # Event loop only, see server/timed_publish.py.
         self._timed_publish_registry = TimedPublishRegistry()
     def _get_topic_type(self, topic_name: str) -> str | None:
         try:
@@ -1238,6 +1239,8 @@ class _MCPStreamSession:
 
         msg_type = types[0]
 
+        if duration is not None and (error := _duration_error("duration", duration)):
+            return {"error": error}
         # Fallback to avoid infinite wait
         if not duration and not message_limit:
             duration = SUBCRIPTION_DURATION_TIME  # default duration in seconds
@@ -1452,18 +1455,13 @@ class _MCPStreamSession:
         except Exception as e:
             return {"error": f"Failed to load message type: {str(e)}"}
 
-        # Validate timing parameters before creating anything, so a rejected
-        # request does not leak a publisher on the shared node.
         timed_publish = frequency is not None and duration is not None
         if timed_publish:
             timing_error = validate_timed_publish_args(frequency, duration)
             if timing_error:
                 return {"error": timing_error}
 
-        # Ask the server's own long-lived node which QoS the subscribers use:
-        # it shares the DDS participant and resolves names like any node in
-        # this context. A temporary node per publish cost 12 to 58 ms on the
-        # event loop; this question costs about 0.3 ms.
+        # Not on a temporary node: creating one blocks the event loop for up to 58 ms.
         qos = self.get_qos_for_publisher_topic(self.node, topic_name)
 
         pub = None
@@ -1472,19 +1470,9 @@ class _MCPStreamSession:
             msg_instance = msg_class()
             set_message_fields(msg_instance, data)
 
-            # The registry key is the topic name as ROS resolved it, so every
-            # spelling of one topic (relative, absolute, remapped) is one key.
             topic_key = self._timed_publish_registry.key_for(self.node, topic_name)
 
             if timed_publish:
-                # The loop runs on the server's event loop inside this
-                # request's own task (the tool dispatches publish through
-                # run_tool_async): cancelling the request cancels the loop;
-                # a newer publish on this topic, or cancel_active_publish,
-                # stops it through its stop flag so this call still returns a
-                # result. The stop message published by that newer call can
-                # never be followed by a message of this loop. See
-                # server/timed_publish.py.
                 outcome = await run_registered_timed_publish(
                     self._timed_publish_registry,
                     topic_key,
@@ -1502,17 +1490,12 @@ class _MCPStreamSession:
                     "elapsed_sec": outcome["elapsed_sec"],
                 }
                 if outcome["stopped_by"]:
-                    # Stopped by a newer publish or cancel_active_publish:
-                    # a normal result, so this call's client gets a reply
-                    # (a request that ends as CancelledError gets none).
+                    # A normal result: a request that ends as CancelledError gets no reply.
                     result["status"] = "stopped"
                     result["stopped_by"] = outcome["stopped_by"]
                 return result
             else:
-                # Single publish; stop a timed publish running on this topic
-                # first. There is no await between the stop and this
-                # publish, so the stop command is the last message on the
-                # topic.
+                # Stops a running timed publish. No await between that and the publish: the stop must be last.
                 best_effort = self._best_effort_subscribers(topic_name)
                 if best_effort:
                     # The old command stops now; the new publisher needs a moment to connect.
@@ -1526,14 +1509,7 @@ class _MCPStreamSession:
                 if best_effort:
                     await asyncio.sleep(BEST_EFFORT_PAUSE_SEC)
 
-                # Only now, after the publish, keep the publisher alive until
-                # the reliable subscribers acknowledged the message: a
-                # publisher destroyed right after publish() could lose a
-                # sample its subscriber had dropped (a "stop" was lost in 2 of
-                # 40 fresh starts). A zero timeout checks without waiting
-                # (measured: 0.1 ms with an unacknowledged sample), so the
-                # event loop is free between checks. Cancelling the request
-                # ends the wait; the finally below destroys the publisher.
+                # A publisher destroyed before this can lose the message.
                 acknowledged = await _wait_for_acknowledgment(pub)
                 result = {
                     "status": "published",
@@ -1626,10 +1602,7 @@ class _MCPStreamSession:
                 goal_msg = action_cls.Goal()
                 set_message_fields(goal_msg, goal_fields)
 
-                # The goal id is chosen here so that it can be reported even if the
-                # server never answers. Imported here: see _wait_for_acknowledgment.
-                from unique_identifier_msgs.msg import UUID
-
+                # Chosen here so that it can be reported even if the server never answers.
                 goal_uuid = uuid.uuid4()
                 goal_id = goal_uuid.hex
                 send_future = client.send_goal_async(goal_msg, goal_uuid=UUID(uuid=list(goal_uuid.bytes)))
@@ -1959,10 +1932,8 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if isinstance(duration_sec, bool) or not isinstance(duration_sec, numbers.Real) or not (
-            math.isfinite(duration_sec) and duration_sec >= 0
-        ):
-            return {"error": f"duration_sec must be a finite number of at least 0, got {duration_sec!r}."}
+        if error := _duration_error("duration_sec", duration_sec):
+            return {"error": error}
         try:
             parts = (action_type or "").split("/")
             if len(parts) == 3:
@@ -2043,10 +2014,8 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        if isinstance(duration_sec, bool) or not isinstance(duration_sec, numbers.Real) or not (
-            math.isfinite(duration_sec) and duration_sec >= 0
-        ):
-            return {"error": f"duration_sec must be a finite number of at least 0, got {duration_sec!r}."}
+        if error := _duration_error("duration_sec", duration_sec):
+            return {"error": error}
         try:
             from action_msgs.msg import GoalStatusArray
 

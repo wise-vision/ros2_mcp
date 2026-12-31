@@ -181,8 +181,6 @@ class PublishMultipleTopicsTool(ToolHandler):
         topics_arg = args.get("topics", [])
 
         ros = await without_blocking(get_ros_extended)
-        # Runs on the event loop inside this request's task: see
-        # server/timed_publish.py for the stop/cancel ordering guarantees.
         result = await ros.publish_multiple_topics(topics_arg)
 
         outputs: list[TextContent] = []

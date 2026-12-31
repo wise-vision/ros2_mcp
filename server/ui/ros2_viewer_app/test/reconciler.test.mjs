@@ -135,7 +135,6 @@ async function sequence(seed, seen) {
       if (started.topic !== wanted.topic || started.view !== wanted.view) problems.push("a frame of another stream");
     },
     onError: () => {},
-    log: () => {},
   });
 
   const held = () => [...delivered.keys()].filter((id) => !stopSent.has(id));
@@ -199,7 +198,7 @@ async function sequence(seed, seen) {
   await drain();
   calm = true;
   const run = async (steps) => {
-    for (let i = 0; i < steps; i++) {
+    for (let i = 0; i < steps && queue.length; i++) {
       step();
       await drain();
       check();

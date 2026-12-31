@@ -44,12 +44,6 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   `server.json` points at the immutable `:jazzy-<version>` image.
 - Images build from the official `ros:<distro>-ros-base` and compile `wisevision_msgs` themselves (no prebuilt base
   image), so every distro builds and picks up current base-image updates.
-- **Image builds and `apt-get install` steps in CI survive an apt mirror that is mid-sync.** An Ubuntu mirror
-  can serve an index that names packages it does not serve yet (`404  Not Found`, `File has unexpected size`,
-  `Hash Sum mismatch`) for 5 to 21 minutes, which failed `Build + smoke` four times in one day. The new
-  `scripts/retry_on_mirror_sync.sh` runs the build (or the install) up to 4 times, waiting 5, 10 and 10 minutes
-  between attempts, and retries only when the output of that attempt shows one of those apt lines. Any other failure still
-  fails at once. The Dockerfile's apt steps also use `-o Acquire::Retries=3` for short network blips.
 
 ### Fixed
 - The SSE transport (`--transport sse`) now checks `Host` and `Origin` like Streamable HTTP does: a loopback bind
@@ -114,7 +108,8 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   Cancelling that request stops all its topics at once.
 - `ros2_service_call` accepts remapped and relative service names, and checks the service it will really call.
 - The discovery wait of the first call no longer blocks other clients when that call is a publish.
-- `ros2_action_subscribe_feedback` and `ros2_action_subscribe_status` refuse a negative duration.
+- The subscribe tools (topics, action feedback, action status) refuse a negative or endless duration. An endless one
+  never returned.
 - The Docker images no longer contain `python3-pip`, `build-essential`, `python3-colcon-common-extensions` and
   `action-tutorials-interfaces`. Images built on top of ours have to install what they need.
 - For Python callers: `publish_to_topic` and `publish_multiple_topics` are coroutines now.

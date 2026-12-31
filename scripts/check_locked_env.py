@@ -10,35 +10,13 @@
 #
 """Fail if a locked dependency this environment needs is not the copy uv.lock pins.
 
-The venv uses --system-site-packages (rclpy and the message packages come from the distro), so
-a package the distro also ships (numpy, pillow, PyYAML, ...) could be imported from the system
-instead of from the venv: an untested version, and for numpy the wrong ABI.
+The venv uses --system-site-packages (rclpy comes from the distro), so a distro copy of numpy,
+PyYAML, ... can be imported instead of the locked one. A copy outside the venv counts only if a
+venv distribution requires it (markers and asked-for extras applied) or the venv has its own copy
+that it shadows: uv.lock also lists packages for other platforms (colorama), which a distro may ship.
+Known limit: an extra asked for only on the `uv` command line is invisible in installed metadata.
 
-The rule. For every package in uv.lock that is installed, the copy Python resolves is checked:
-
-- it carries a version the lock pins (always), and
-- if it lives OUTSIDE the venv, that is reported only when this environment needs the package:
-  (1) a distribution installed in the venv requires it and the requirement's marker holds for this
-      interpreter and platform (extras count when another venv distribution asked for them, itself
-      under a requirement that counts), or
-  (2) the venv has its own copy and the copy elsewhere is the one Python resolves (shadowing, e.g.
-      through the PYTHONPATH that ROS's setup script exports). This is reported even if no
-      metadata requires the package.
-
-A locked name nothing in the venv needs is not reported: uv.lock lists colorama for Windows only,
-and a distro that ships python3-colorama (ROS 2 Rolling) must not turn the job red. Requirements
-come from the metadata of the distributions located in the venv (`importlib.metadata`); a
-distribution outside the venv (e.g. ros2cli under /opt/ros) is not a requirer.
-
-Markers are evaluated with `packaging`, which is not a dependency of this project; whichever copy
-is importable is used (python3-packaging in the image, or the one pytest pulls into the venv). If
-`packaging` cannot be imported the guard exits 2 with one line on stderr: it never skips the check.
-A requirement string `packaging` cannot parse (or whose marker cannot be evaluated) is treated as
-holding and one warning line names it.
-
-Known limit: an extra that only the installer was asked for (the project's own `--extra` on the uv
-command line) is not visible in installed metadata, so it does not count as asked for.
-
+`packaging` is not a project dependency; without it the guard exits 2 instead of skipping.
 Usage (inside the venv): python scripts/check_locked_env.py [path/to/uv.lock]
 """
 
@@ -58,19 +36,12 @@ def locked_versions(lock_text: str) -> dict[str, set[str]]:
     """{normalized name: {versions}} for every registry package in a uv.lock."""
     try:
         import tomllib
-    except ModuleNotFoundError:  # Python 3.10 (Humble): the lock is simple enough to scan
-        tomllib = None
+    except ModuleNotFoundError:  # Python 3.10 (Humble): a project dependency there
+        import tomli as tomllib
     out: dict[str, set[str]] = {}
-    if tomllib is not None:
-        for pkg in tomllib.loads(lock_text).get("package", []):
-            if "registry" in pkg.get("source", {}):
-                out.setdefault(_norm(pkg["name"]), set()).add(pkg["version"])
-        return out
-    for block in lock_text.split("[[package]]")[1:]:
-        name = re.search(r'^name = "([^"]+)"', block, re.MULTILINE)
-        version = re.search(r'^version = "([^"]+)"', block, re.MULTILINE)
-        if name and version and re.search(r"^source = \{ registry", block, re.MULTILINE):
-            out.setdefault(_norm(name.group(1)), set()).add(version.group(1))
+    for pkg in tomllib.loads(lock_text).get("package", []):
+        if "registry" in pkg.get("source", {}):
+            out.setdefault(_norm(pkg["name"]), set()).add(pkg["version"])
     return out
 
 

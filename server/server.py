@@ -196,10 +196,6 @@ async def call_tool(
             reason = known.unavailable_reason() if known and _allowed(name) else None
             raise ValueError(reason or f"Unknown tool: {name}")
 
-        # Handlers with an async path (the publish tools) run on this event
-        # loop, inside the request's own task: a timed publish is cancelled by
-        # cancelling its request and never occupies a worker thread. Blocking
-        # sync handlers run in a worker thread so they cannot stall the loop.
         return await toolhandler.execute_tool_handler(tool_handler, arguments)
     except Exception as e:
         logging.error(traceback.format_exc())
