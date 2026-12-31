@@ -132,20 +132,23 @@ class StopSignal:
 
 
 class _PausingMessage:
-    """A single message that waits for its publisher to connect. Sent once, by its own request or by a newer one."""
+    """A single message that waits for its publisher to connect. Sent once, when the pause is over or when a newer
+    call hurries it; never once its request has been cancelled. ``sent`` is what the request waits for:
+    cancelling the request cancels it at that moment, before the request itself gets to run again."""
 
     def __init__(self, publish: Callable[[], None]) -> None:
-        self._publish: Callable[[], None] | None = publish
-        self.error: Exception | None = None  # for its own request, not for the one that hurried it
+        self._publish = publish
+        self.sent = asyncio.get_running_loop().create_future()
 
     def send(self) -> None:
-        publish, self._publish = self._publish, None
-        if publish is None:
+        if self.sent.done():
             return
         try:
-            publish()
+            self._publish()
         except Exception as e:
-            self.error = e
+            self.sent.set_exception(e)  # for its own request, not for the one that hurried it
+        else:
+            self.sent.set_result(None)
 
 
 class TimedPublishRegistry:
@@ -177,14 +180,13 @@ class TimedPublishRegistry:
         self.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
         message = _PausingMessage(publish)
         self._pausing[topic_key] = message
+        timer = asyncio.get_running_loop().call_later(pause_sec, message.send)
         try:
-            await asyncio.sleep(pause_sec)
-            message.send()
+            await message.sent
         finally:
+            timer.cancel()
             if self._pausing.get(topic_key) is message:
                 del self._pausing[topic_key]
-        if message.error is not None:
-            raise message.error
 
     def begin(self, topic_key: str) -> StopSignal:
         """Become the timed publish on ``topic_key``: stop the loop already
@@ -384,14 +386,18 @@ async def run_registered_timed_publish(
     duration: float,
     context_ok: Callable[[], bool] | None = None,
     sleep: Callable[[float], Awaitable[None]] | None = None,
+    signal: StopSignal | None = None,
 ) -> dict:
     """Run one timed-publish loop as the current task, registered for
     ``topic_key``: starting it stops any loop already registered on that
     topic, and the teardown is identity-guarded so a replaced loop cannot
     unregister its successor. Used by both publishing tools; see the module
     docstring for the ordering guarantees this provides. ``sleep`` is a test
-    injection point."""
-    signal = registry.begin(topic_key)
+    injection point. A caller that runs this in a task of its own passes the
+    ``signal`` it got from ``registry.begin``: the task starts later, and a
+    stop that arrives in between must find the loop registered."""
+    if signal is None:
+        signal = registry.begin(topic_key)
     try:
         return await run_timed_publish_loop(
             publish,

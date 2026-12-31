@@ -110,6 +110,8 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   received it.
 - A single `ros2_topic_publish` to a best-effort subscriber takes 0.2 seconds longer, so that the message is not lost
   while the publisher connects or goes away. The reply says when a subscriber cannot confirm a message.
+- A stop or `cancel_active_publish` that arrives right behind `ros2_publish_multiple_topics` is no longer missed.
+  Cancelling that request stops all its topics at once.
 - `ros2_service_call` accepts remapped and relative service names, and checks the service it will really call.
 - The discovery wait of the first call no longer blocks other clients when that call is a publish.
 - `ros2_action_subscribe_feedback` and `ros2_action_subscribe_status` refuse a negative duration.

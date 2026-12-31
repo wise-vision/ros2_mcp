@@ -215,6 +215,7 @@ class ExtendedROS2Manager:
 
         publishers = []  # publishers whose loops we must destroy at the end
         loop_tasks = []
+        signals = []  # (topic key, signal) of every loop
         for config in configs:
             topic_name = config.get("topic_name")
             msg_type = config.get("message_type")
@@ -251,18 +252,21 @@ class ExtendedROS2Manager:
 
                 # Key = the topic name as ROS resolved it (namespace, remaps).
                 topic_key = registry.key_for(base.node, topic_name)
-                loop_tasks.append(
-                    asyncio.create_task(
-                        run_registered_timed_publish(
-                            registry,
-                            topic_key,
-                            lambda pub=pub, msg=msg_instance: pub.publish(msg),
-                            frequency=freq,
-                            duration=duration,
-                            context_ok=base.node.context.ok,
-                        )
+                # Registered now, not when the task gets to run: a stop may come first.
+                signal = registry.begin(topic_key)
+                signals.append((topic_key, signal))
+                task = asyncio.create_task(
+                    run_registered_timed_publish(
+                        registry,
+                        topic_key,
+                        lambda pub=pub, msg=msg_instance: pub.publish(msg),
+                        frequency=freq,
+                        duration=duration,
+                        context_ok=base.node.context.ok,
+                        signal=signal,
                     )
                 )
+                loop_tasks.append((topic_name, task))
                 publishers.append(pub)
                 results[topic_name] = "Publishing started"
             except Exception as e:
@@ -274,21 +278,16 @@ class ExtendedROS2Manager:
                         pass
 
         try:
-            # Wait for every loop. One topic being stopped early (a newer
-            # publish on that topic) must not cancel its siblings, so this is
-            # a wait loop rather than asyncio.gather.
-            pending = set(loop_tasks)
-            while pending:
-                _done, pending = await asyncio.wait(
-                    pending, return_when=asyncio.FIRST_COMPLETED
-                )
+            # A loop that is stopped early (a newer publish on that topic) ends normally and leaves its siblings
+            # alone. Cancelling this request cancels every loop at that moment, not one event loop step later.
+            outcomes = await asyncio.gather(*(task for _, task in loop_tasks), return_exceptions=True)
+            for (topic_name, _), outcome in zip(loop_tasks, outcomes):
+                if isinstance(outcome, Exception):
+                    results[topic_name] = f"Failed to publish: {outcome}"
         finally:
-            # Request cancellation (or an exception) must stop every loop and
-            # still destroy the publishers.
-            for task in pending:
-                task.cancel()
-            if pending:
-                await asyncio.wait(pending)
+            # An error or a cancelled request must still destroy the publishers.
+            for topic_key, signal in signals:
+                registry.end(topic_key, signal)  # a task cancelled before its first step never does
             for pub in publishers:
                 try:
                     base.node.destroy_publisher(pub)
