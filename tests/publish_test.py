@@ -202,7 +202,9 @@ def test_several_topics_stop_one_by_one_and_all_at_once_when_cancelled(serve, li
             await arrived(listener, "moving")
         await publish(names[0])
         await assert_silent(arm, "moving")
-        await arrived(base, "moving", base.received.count("moving") + 5)  # the others drive on
+        for listener in (base, head):  # the others drive on
+            await listener.pump(0.3)  # what was on the wire already
+            await arrived(listener, "moving", listener.received.count("moving") + 5)
         driving.cancel()
         with pytest.raises(asyncio.CancelledError):
             await driving

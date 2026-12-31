@@ -103,8 +103,8 @@ def silent_action(silent):
 
 def test_cancel_by_id_cancels_that_goal(manager, serve):
     server = serve()
-    first, second = [manager.send_action_goal(server.name, ACTION_TYPE, {"order": n}) for n in (3, 4)]
-    for response in (first, second):
+    first, second, third = [manager.send_action_goal(server.name, ACTION_TYPE, {"order": n}) for n in (3, 4, 5)]
+    for response in (first, second, third):
         assert response["accepted"] is True, response
         assert len(response["goal_id"]) == 32 and int(response["goal_id"], 16), response
 
@@ -116,8 +116,9 @@ def test_cancel_by_id_cancels_that_goal(manager, serve):
     assert server.cancelled == [first["goal_id"]]
 
     cancel = manager.cancel_action_goal(manager.node, server.name, cancel_all=True)
-    assert [goal["goal_id"] for goal in cancel["goals_canceling"]] == [second["goal_id"]], cancel
-    wait_for(lambda: server.cancelled == [first["goal_id"], second["goal_id"]], "all goals were cancelled")
+    rest = {second["goal_id"], third["goal_id"]}
+    assert {goal["goal_id"] for goal in cancel["goals_canceling"]} == rest, cancel
+    wait_for(lambda: set(server.cancelled) == {first["goal_id"], *rest}, "all goals were cancelled")
 
 
 # --- errors after the send ----------------------------------------------------------------------------
