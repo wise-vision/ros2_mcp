@@ -26,6 +26,16 @@ def wait_for(condition, what: str, timeout: float = 15.0) -> None:
         time.sleep(0.01)
 
 
+def within(seconds: float, call):
+    """The call's result, or a failure if it is still blocked after ``seconds``."""
+    box: list = []
+    thread = threading.Thread(target=lambda: box.append(call()), daemon=True)
+    thread.start()
+    thread.join(seconds)
+    assert box, f"still blocked after {seconds} s"
+    return box[0]
+
+
 class Listener:
     """A subscriber in this process, spun by the test. ``received`` is what was really on the topic."""
 

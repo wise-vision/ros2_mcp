@@ -18,7 +18,6 @@ import hashlib
 import importlib.util
 import json
 import pathlib
-import sys
 from types import SimpleNamespace
 
 import pytest

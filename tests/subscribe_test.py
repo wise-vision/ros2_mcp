@@ -23,7 +23,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from rclpy.qos import QoSDurabilityPolicy, QoSPresetProfiles, QoSProfile, QoSReliabilityPolicy
 from rclpy.subscription import Subscription
-from ros_helpers import wait_for
+from ros_helpers import wait_for, within
 from std_msgs.msg import String
 
 from server import ros2_manager, tools_ros2, tools_ros2_extended
@@ -278,3 +278,14 @@ def test_choosing_qos_for_a_topic_leaves_the_default_profile_alone(manager, peer
 
     assert (chosen.reliability, chosen.durability) == (BEST_EFFORT.reliability, LATCHED.durability)
     assert after == before
+
+
+@pytest.mark.parametrize("bad", [-1.0, float("nan"), float("inf"), True])
+def test_a_duration_that_would_never_end_is_refused(manager, bad):
+    topic = "/parameter_events"  # every node has it
+    one = within(8.0, lambda: manager.subscribe_topic(topic, duration=bad))
+    several = within(
+        8.0, lambda: ExtendedROS2Manager(manager).subscribe_multiple_topics([{"name": topic, "duration": bad}])
+    )
+    assert "finite number" in one.get("error", ""), one
+    assert "finite number" in several[topic].get("error", ""), several

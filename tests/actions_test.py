@@ -27,7 +27,7 @@ from rclpy.callback_groups import ReentrantCallbackGroup
 from rclpy.client import Client
 from rclpy.executors import Executor
 from rclpy.node import Node
-from ros_helpers import wait_for
+from ros_helpers import wait_for, within
 from rosgraph_msgs.msg import Clock
 from std_srvs.srv import Trigger
 
@@ -99,16 +99,6 @@ def silent_action(silent):
     server = ActionServer(silent, Fibonacci, "/silent_action", lambda handle: Fibonacci.Result())
     yield "/silent_action"
     server.destroy()
-
-
-def _within(seconds: float, call):
-    """The call's result, or a failure if it is still blocked after ``seconds``."""
-    box: list = []
-    thread = threading.Thread(target=lambda: box.append(call()), daemon=True)
-    thread.start()
-    thread.join(seconds)
-    assert box, f"still blocked after {seconds} s"
-    return box[0]
 
 
 def test_cancel_by_id_cancels_that_goal(manager, serve):
@@ -214,7 +204,7 @@ def test_a_huge_result_timeout_does_not_cancel_the_goal(manager, serve):
 def test_an_unanswered_goal_request_ends_in_an_error_that_names_the_goal(manager, silent_action, monkeypatch):
     monkeypatch.setattr(rm, "GOAL_RESPONSE_TIMEOUT_SEC", 1.0)
 
-    result = _within(8.0, lambda: manager.send_action_goal(silent_action, ACTION_TYPE, {"order": 3}))
+    result = within(8.0, lambda: manager.send_action_goal(silent_action, ACTION_TYPE, {"order": 3}))
 
     assert "timed out" in result["error"], result
     assert len(result["goal_id"]) == 32  # the robot may still accept it: the caller needs the id to cancel
@@ -222,7 +212,7 @@ def test_an_unanswered_goal_request_ends_in_an_error_that_names_the_goal(manager
 
 
 def test_a_cancel_that_is_never_answered_is_not_confirmed(manager, silent_action):
-    response = _within(
+    response = within(
         8.0, lambda: manager.cancel_action_goal(manager.node, silent_action, "0" * 31 + "1", wait_timeout_sec=2.0)
     )
 
@@ -281,7 +271,7 @@ def test_a_remapped_simulation_clock_reaches_the_feedback(new_manager, serve, pe
 @pytest.mark.parametrize("bad", [-1.0, 0.0, float("nan"), float("inf")])
 def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent(manager, serve, bad):
     server = serve()
-    answers = _within(
+    answers = within(
         8.0,
         lambda: [
             manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3}, wait_for_result=True, timeout_sec=bad),
@@ -295,7 +285,7 @@ def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent
 
 @pytest.mark.parametrize("bad", [-5.0, float("nan"), float("inf"), None, True])
 def test_no_action_tool_can_be_told_to_listen_forever(manager, bad):
-    answers = _within(
+    answers = within(
         6.0,
         lambda: [
             manager.action_subscribe_status("/nothing", duration_sec=bad),
@@ -358,7 +348,7 @@ def test_the_servers_node_is_never_spun_and_nothing_is_left_behind(manager, serv
     record(ActionClient, "destroy", destroyed_clients)
 
     for name in ("/hangs", "/not_there"):
-        _within(8.0, lambda: manager.call_service(name, TRIGGER, {}, timeout_sec=0.3))
+        within(8.0, lambda: manager.call_service(name, TRIGGER, {}, timeout_sec=0.3))
     goal_id = manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3})["goal_id"]
     waited = manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3}, wait_for_result=True, timeout_sec=0.5)
     assert waited["goal_id"], waited

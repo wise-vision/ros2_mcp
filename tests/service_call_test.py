@@ -16,7 +16,6 @@ Every name ROS accepts reaches its service (remapped once), and the first use of
 import json
 import subprocess
 import sys
-import threading
 from unittest.mock import patch
 
 import pytest
@@ -24,7 +23,7 @@ import rclpy
 from example_interfaces.action import Fibonacci
 from mcp.types import TextContent
 from rclpy.action import ActionServer
-from ros_helpers import wait_for
+from ros_helpers import wait_for, within
 from std_srvs.srv import Trigger
 
 from server import ros2_manager as rm
@@ -55,21 +54,11 @@ def _tool(manager, name: str, service_type: str = TRIGGER, **more) -> dict:
     return json.loads(content[0].text)
 
 
-def _within(seconds: float, call):
-    """The call's result, or a failure if it is still blocked after ``seconds``."""
-    box: list = []
-    thread = threading.Thread(target=lambda: box.append(call()), daemon=True)
-    thread.start()
-    thread.join(seconds)
-    assert box, f"still blocked after {seconds} s"
-    return box[0]
-
-
 def test_a_service_that_never_replies_ends_in_a_timeout_error(manager, silent, monkeypatch):
     monkeypatch.setattr(rm, "SERVICE_CALL_TIMEOUT_SEC", 1.0)
 
-    result = _within(8.0, lambda: manager.call_service("/never_replies", TRIGGER, {}))
-    chosen = _within(8.0, lambda: _tool(manager, "/never_replies", timeout_sec=0.5))
+    result = within(8.0, lambda: manager.call_service("/never_replies", TRIGGER, {}))
+    chosen = within(8.0, lambda: _tool(manager, "/never_replies", timeout_sec=0.5))
 
     assert "timed out" in result["error"] and "/never_replies" in result["error"], result
     assert "within 0.5 s" in chosen["error"], chosen
