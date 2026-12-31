@@ -41,8 +41,7 @@ jobs:
           python3-pip \
           git \
           ros-jazzy-example-interfaces \
-          ros-jazzy-mavros-msgs \
-          ros-jazzy-action-tutorials-interfaces
+          ros-jazzy-mavros-msgs
         python3 -m pip install --break-system-packages uv==0.9.27
         git config --global --add safe.directory "$GITHUB_WORKSPACE"
 
