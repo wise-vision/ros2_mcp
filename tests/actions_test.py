@@ -222,7 +222,9 @@ def test_an_unanswered_goal_request_ends_in_an_error_that_names_the_goal(manager
 
 
 def test_a_cancel_that_is_never_answered_is_not_confirmed(manager, silent_action):
-    response = manager.cancel_action_goal(manager.node, silent_action, "0" * 31 + "1", wait_timeout_sec=2.0)
+    response = _within(
+        8.0, lambda: manager.cancel_action_goal(manager.node, silent_action, "0" * 31 + "1", wait_timeout_sec=2.0)
+    )
 
     assert "not confirmed" in response["error"], response
     assert "may still be cancelled later" in response["error"], response
@@ -331,6 +333,7 @@ def test_a_hung_service_call_does_not_hold_up_a_cancel(manager, serve, silent, m
         assert hung.is_alive(), "the cancel waited for the hung service call"
     finally:
         hung.join(12.0)
+    assert not hung.is_alive(), "the service call never ended"
 
 
 def test_the_servers_node_is_never_spun_and_nothing_is_left_behind(manager, serve, silent, monkeypatch):
@@ -354,8 +357,8 @@ def test_the_servers_node_is_never_spun_and_nothing_is_left_behind(manager, serv
     record(ActionClient, "__init__", clients)
     record(ActionClient, "destroy", destroyed_clients)
 
-    manager.call_service("/hangs", TRIGGER, {}, timeout_sec=0.3)
-    manager.call_service("/not_there", TRIGGER, {}, timeout_sec=0.3)
+    for name in ("/hangs", "/not_there"):
+        _within(8.0, lambda: manager.call_service(name, TRIGGER, {}, timeout_sec=0.3))
     goal_id = manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3})["goal_id"]
     waited = manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3}, wait_for_result=True, timeout_sec=0.5)
     assert waited["goal_id"], waited
