@@ -8,11 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""The history tool is offered only where its message package, ``lora_msgs``, is installed (#70).
-
-Each case runs a fresh interpreter, because the tool set is built on import.
-"""
-
 import json
 import os
 import pathlib
@@ -37,6 +32,7 @@ print("RESULT " + json.dumps({"names": names, "known": list(server.all_tool_hand
 
 
 def _run(tmp_path, with_package: bool) -> dict:
+    # Fresh interpreter per case because the tool set is built on import.
     env = dict(os.environ, ROS2_MCP_READONLY="0")
     env["PYTHONPATH"] = os.pathsep.join([str(REPO), env.get("PYTHONPATH", "")])
     if with_package:
@@ -58,9 +54,8 @@ def _run(tmp_path, with_package: bool) -> dict:
 
 def test_the_history_tool_is_not_offered_without_its_message_package(tmp_path):
     result = _run(tmp_path, with_package=False)
-    assert set(result["names"]) == set(result["known"]) - {HISTORY}, "only the history tool is missing"
-    assert "lora_msgs" in result["error"], "calling it anyway must say what is missing"
-    assert "No module named" not in result["error"]
+    assert set(result["names"]) == set(result["known"]) - {HISTORY}
+    assert "lora_msgs" in result["error"] and "No module named" not in result["error"]
 
 
 def test_the_history_tool_is_offered_with_its_message_package(tmp_path):

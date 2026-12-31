@@ -8,12 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""Action goals: one that is on its way is never lost track of, and a cancel is claimed only when the server says so.
-
-Names follow the remappings, unusable waits are refused, and a call leaves nothing behind and never spins the
-server's node.
-"""
-
 import threading
 import time
 
@@ -38,8 +32,6 @@ TRIGGER = "std_srvs/srv/Trigger"
 
 
 class _Server:
-    """A Fibonacci server whose goals run until they are cancelled."""
-
     def __init__(self, node, name: str, cancel: CancelResponse):
         self.name = name
         self.accepted: list[str] = []
@@ -88,7 +80,6 @@ def serve(peer):
 
 @pytest.fixture
 def silent(manager):
-    """A node whose servers can be discovered and never answer, because nobody spins it."""
     node = rclpy.create_node("silent_servers")
     yield node
     node.destroy_node()
@@ -121,9 +112,6 @@ def test_cancel_by_id_cancels_that_goal(manager, serve):
     wait_for(lambda: set(server.cancelled) == {first["goal_id"], *rest}, "all goals were cancelled")
 
 
-# --- errors after the send ----------------------------------------------------------------------------
-
-
 def test_an_error_right_after_the_send_names_the_goal(manager, serve, monkeypatch):
     server = serve()
     sent: list[str] = []
@@ -132,17 +120,15 @@ def test_an_error_right_after_the_send_names_the_goal(manager, serve, monkeypatc
     def send_then_fail(self, goal, *args, **kwargs):
         sent.append(bytes(kwargs["goal_uuid"].uuid).hex())
         real(self, goal, *args, **kwargs)
-        wait_for(lambda: server.accepted, "the request arrived")  # it breaks while waiting
+        wait_for(lambda: server.accepted, "the request arrived")
         raise RuntimeError("the wait broke")
 
     monkeypatch.setattr(ActionClient, "send_goal_async", send_then_fail)
 
     response = manager.send_action_goal(server.name, ACTION_TYPE, {"order": 3})
 
-    assert "the wait broke" in response["error"]
-    assert "may be running" in response["error"]
-    assert [response["goal_id"]] == sent
-    assert "cancel_confirmed" not in response, "nobody asked to wait, so nothing is cancelled"
+    assert "the wait broke" in response["error"] and "may be running" in response["error"]
+    assert [response["goal_id"]] == sent and "cancel_confirmed" not in response
     wait_for(lambda: server.accepted == sent, "the server ran the goal")
     assert server.cancelled == []
 
@@ -212,8 +198,7 @@ def test_an_unanswered_goal_request_ends_in_an_error_that_names_the_goal(manager
     result = within(8.0, lambda: manager.send_action_goal(silent_action, ACTION_TYPE, {"order": 3}))
 
     assert "timed out" in result["error"], result
-    assert len(result["goal_id"]) == 32  # the robot may still accept it: the caller needs the id to cancel
-    assert result.get("accepted") is not True
+    assert len(result["goal_id"]) == 32 and result.get("accepted") is not True
 
 
 def test_a_cancel_that_is_never_answered_is_not_confirmed(manager, silent_action):
@@ -234,11 +219,7 @@ def test_action_status_reports_its_own_errors(manager, monkeypatch):
     assert manager.action_subscribe_status("/fibonacci") == {"error": "no qos today"}
 
 
-# --- names and the simulation clock -------------------------------------------------------------------
-
-
 def test_every_action_tool_follows_the_remapping_once(new_manager, serve):
-    # Not remapping ends on "/aliased", remapping twice on "/elsewhere".
     manager = new_manager("-r", "/aliased:=/real", "-r", "/real:=/elsewhere")
     server = serve("/real")
 
@@ -270,9 +251,6 @@ def test_a_remapped_simulation_clock_reaches_the_feedback(new_manager, serve, pe
     assert any(m["recv_stamp"]["sec"] == 12345 for m in feedback["messages"]), feedback["messages"][-1]
 
 
-# --- waits that cannot work ---------------------------------------------------------------------------
-
-
 @pytest.mark.parametrize("bad", [-1.0, 0.0, float("nan"), float("inf")])
 def test_a_wait_that_is_not_a_positive_number_is_refused_before_anything_is_sent(manager, serve, bad):
     server = serve()
@@ -301,9 +279,6 @@ def test_no_action_tool_can_be_told_to_listen_forever(manager, bad):
     assert all("finite number" in answer.get("error", "") for answer in answers), answers
 
 
-# --- calls bring their own node -----------------------------------------------------------------------
-
-
 def test_a_hung_service_call_does_not_hold_up_a_cancel(manager, serve, silent, monkeypatch):
     server = serve()
     silent.create_service(Trigger, "/hangs", lambda _req, res: res)
@@ -328,10 +303,10 @@ def test_a_hung_service_call_does_not_hold_up_a_cancel(manager, serve, silent, m
         assert cancel.get("return_code_text") == "ERROR_NONE", cancel
         assert hung.is_alive(), "the cancel waited for the hung service call"
     finally:
-        for _ in range(100):  # now it is answered
+        for _ in range(100):
             if hung.is_alive():
                 rclpy.spin_once(silent, timeout_sec=0.1)
-    assert not hung.is_alive(), "the service call never ended"
+    assert not hung.is_alive()
 
 
 def test_the_servers_node_is_never_spun_and_nothing_is_left_behind(manager, serve, silent, monkeypatch):
@@ -372,5 +347,5 @@ def test_the_servers_node_is_never_spun_and_nothing_is_left_behind(manager, serv
     assert result.get("status") == "CANCELED", result
 
     assert manager.node not in spun
-    assert nodes and set(nodes) <= set(destroyed_nodes), "a call left its node behind"
-    assert clients and set(clients) <= set(destroyed_clients), "a call left its action client behind"
+    assert nodes and set(nodes) <= set(destroyed_nodes)
+    assert clients and set(clients) <= set(destroyed_clients)

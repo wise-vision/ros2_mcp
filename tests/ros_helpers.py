@@ -8,8 +8,6 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""ROS helpers for the tests that use real nodes. The fixtures are in conftest.py."""
-
 import asyncio
 import threading
 import time
@@ -20,7 +18,6 @@ from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
 
 
 def wait_for(condition, what: str, timeout: float = 15.0) -> None:
-    """Block until ``condition()`` holds; fail the test instead of hanging when it never does."""
     deadline = time.monotonic() + timeout
     while not condition():
         assert time.monotonic() < deadline, f"never happened within {timeout:g} s: {what}"
@@ -28,7 +25,6 @@ def wait_for(condition, what: str, timeout: float = 15.0) -> None:
 
 
 def within(seconds: float, call):
-    """The call's result (or exception), or a failure if it is still blocked after ``seconds``."""
     future: Future = Future()
 
     def run():
@@ -42,8 +38,6 @@ def within(seconds: float, call):
 
 
 class Listener:
-    """A subscriber in this process, spun by the test. ``received`` is what was really on the topic."""
-
     def __init__(self, msg_type, topic: str, qos=100):
         self.node = rclpy.create_node("test_listener")
         self.received: list = []
@@ -52,7 +46,6 @@ class Listener:
         self._executor.add_node(self.node)
 
     async def pump(self, seconds: float, until=lambda: False) -> None:
-        """Receive for ``seconds``, or until ``until()`` holds."""
         end = time.monotonic() + seconds
         while time.monotonic() < end and not until():
             self._executor.spin_once(timeout_sec=0)
@@ -64,8 +57,6 @@ class Listener:
 
 
 class Peer:
-    """Another ROS participant, like a robot: its own context, no ROS arguments, spinning in a thread."""
-
     def __init__(self):
         self.context = rclpy.Context()
         rclpy.init(context=self.context, args=[])
