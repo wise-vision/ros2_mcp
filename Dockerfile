@@ -10,6 +10,7 @@ RUN npm run build
 
 FROM ros:${ROS_DISTRO}-ros-base AS msgs_build
 RUN [ "$ROS_DISTRO" != rolling ] || (apt-get -o Acquire::Retries=3 update && apt-get -o Acquire::Retries=3 upgrade -y)
+# Release 2602
 ARG WISEVISION_MSGS_SHA=a6df52afd3a78a813b45923e4d7f1e04a36377ba
 RUN git init -q /src/wisevision_msgs && \
     git -C /src/wisevision_msgs fetch -q --depth 1 https://github.com/wise-vision/wisevision_msgs.git "$WISEVISION_MSGS_SHA" && \
@@ -70,9 +71,8 @@ RUN uv venv --system-site-packages && uv sync --locked --extra custom-prompts --
 
 COPY . /app
 COPY --from=ui_build /ui/index.html /app/server/ui/ros2_viewer_app/index.html
-RUN uv sync --locked --extra custom-prompts && mkdir -p /ros2_mcp_prompts /app/custom_msgs
+RUN uv sync --locked --extra custom-prompts
 
-VOLUME ["/ros2_mcp_prompts"]
 EXPOSE 8123
 ENTRYPOINT []
 CMD ["/app/scripts/run_server.sh"]

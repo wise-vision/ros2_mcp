@@ -33,7 +33,7 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 - SSE transport now enforces `Host` and `Origin` checks (honoring `--allowed-host` / `ROS2_MCP_ALLOWED_HOSTS`), disables Starlette debug tracebacks, and warns on non-loopback binds.
 - ROS 2 Viewer App escapes inline config markup (`<`, `>`, `&`), scopes saved config per MCP session, and accepts tool replies only from its host window.
 - `sensor_msgs/CompressedImage` decoding is restricted to JPEG and PNG.
-- Updated dependencies with known vulnerabilities (`mcp>=1.30.0`, `certifi`, `pillow`).
+- Updated dependencies with known vulnerabilities (`mcp>=1.30.0`, `certifi`, `pillow`; Humble stays on Pillow 12.3, the last one for Python 3.10).
 
 ## 2610 (2026-09-29)
 

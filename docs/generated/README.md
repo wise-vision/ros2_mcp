@@ -57,5 +57,4 @@ above) in the `tool-docs` artifact for the docs site.
 
 ## Mutating flag
 
-`mutating` comes from `server.tool_safety.is_mutating(name)` when that module exists. Until then it
-is `"unknown"`. Regenerate after `server/tool_safety.py` lands.
+`mutating` comes from `server.tool_safety.is_mutating(name)`.
