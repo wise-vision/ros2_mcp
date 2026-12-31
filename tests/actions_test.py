@@ -44,8 +44,9 @@ class _Server:
         self.name = name
         self.accepted: list[str] = []
         self.cancelled: list[str] = []
+        self.ended: list[str] = []
         self.stop = threading.Event()
-        ActionServer(
+        self.action_server = ActionServer(
             node,
             Fibonacci,
             name,
@@ -66,6 +67,7 @@ class _Server:
             self.cancelled.append(goal_id)
         else:
             handle.abort()
+        self.ended.append(goal_id)
         return Fibonacci.Result()
 
 
@@ -80,6 +82,8 @@ def serve(peer):
     yield start
     for server in servers:
         server.stop.set()
+        wait_for(lambda: len(server.ended) == len(server.accepted), "the goals ended")
+        server.action_server.destroy()  # destroy_node leaves it, and the next test would find it
 
 
 @pytest.fixture

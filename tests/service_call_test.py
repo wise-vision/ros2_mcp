@@ -165,9 +165,11 @@ def test_the_first_use_of_a_type_from_several_threads(peer):
         handle.succeed()
         return Fibonacci.Result()
 
-    ActionServer(peer.node, Fibonacci, "/first_use", run)
+    server = ActionServer(peer.node, Fibonacci, "/first_use", run)
     peer.node.create_service(Trigger, "/first_use_service", lambda _req, _res: Trigger.Response(message="pong"))
-
-    out = subprocess.run([sys.executable, "-c", FIRST_USE], capture_output=True, text=True, timeout=90)
+    try:
+        out = subprocess.run([sys.executable, "-c", FIRST_USE], capture_output=True, text=True, timeout=90)
+    finally:
+        server.destroy()
 
     assert "GOOD" in out.stdout, out.stdout[-1500:] + out.stderr[-1500:]
