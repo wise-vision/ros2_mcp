@@ -1514,11 +1514,13 @@ class _MCPStreamSession:
                 # publish, so the stop command is the last message on the
                 # topic.
                 best_effort = self._best_effort_subscribers(topic_name)
-                async with self._timed_publish_registry.turn(topic_key):
+                if best_effort:
+                    # The old command stops now; the new publisher needs a moment to connect.
+                    await self._timed_publish_registry.send_after(
+                        topic_key, BEST_EFFORT_PAUSE_SEC, lambda: pub.publish(msg_instance)
+                    )
+                else:
                     self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
-                    if best_effort:
-                        # The old command has stopped; the new publisher needs a moment to connect.
-                        await asyncio.sleep(BEST_EFFORT_PAUSE_SEC)
                     pub.publish(msg_instance)
                 subscribers = int(pub.get_subscription_count())
                 if best_effort:

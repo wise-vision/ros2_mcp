@@ -58,7 +58,6 @@ the ROS 2 CI containers.
 """
 
 import asyncio
-import contextlib
 import math
 import time
 from collections.abc import Awaitable, Callable
@@ -132,6 +131,23 @@ class StopSignal:
             self._waker = None
 
 
+class _PausingMessage:
+    """A single message that waits for its publisher to connect. Sent once, by its own request or by a newer one."""
+
+    def __init__(self, publish: Callable[[], None]) -> None:
+        self._publish: Callable[[], None] | None = publish
+        self.error: Exception | None = None  # for its own request, not for the one that hurried it
+
+    def send(self) -> None:
+        publish, self._publish = self._publish, None
+        if publish is None:
+            return
+        try:
+            publish()
+        except Exception as e:
+            self.error = e
+
+
 class TimedPublishRegistry:
     """The running timed-publish loop per topic (key = topic name as ROS resolved it).
 
@@ -143,7 +159,7 @@ class TimedPublishRegistry:
 
     def __init__(self) -> None:
         self._signals: dict[str, StopSignal] = {}
-        self._turns: dict[str, list] = {}  # topic key -> [lock, number of users]
+        self._pausing: dict[str, _PausingMessage] = {}
 
     @staticmethod
     def key_for(node, topic_name: str) -> str:
@@ -153,19 +169,22 @@ class TimedPublishRegistry:
         a name ROS rejects."""
         return node.resolve_topic_name((topic_name or "").strip())
 
-    @contextlib.asynccontextmanager
-    async def turn(self, topic_key: str):
-        """Publishes on one topic start in the order they were asked for, also when one has to pause before its
-        message goes out. Never suspends while nobody else holds the turn."""
-        entry = self._turns.setdefault(topic_key, [asyncio.Lock(), 0])
-        entry[1] += 1
+    async def send_after(self, topic_key: str, pause_sec: float, publish: Callable[[], None]) -> None:
+        """Stop the loop on ``topic_key``, then ``publish()`` after a pause, or at once when anything newer
+        arrives on the topic (a message, a timed publish, a cancel). So messages go out in the order they were
+        asked for, nothing follows a newer stop, and nobody ever waits for somebody else's pause. A request that
+        is cancelled during the pause publishes nothing."""
+        self.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
+        message = _PausingMessage(publish)
+        self._pausing[topic_key] = message
         try:
-            async with entry[0]:  # asyncio.Lock is first come, first served
-                yield
+            await asyncio.sleep(pause_sec)
+            message.send()
         finally:
-            entry[1] -= 1
-            if not entry[1]:
-                self._turns.pop(topic_key, None)
+            if self._pausing.get(topic_key) is message:
+                del self._pausing[topic_key]
+        if message.error is not None:
+            raise message.error
 
     def begin(self, topic_key: str) -> StopSignal:
         """Become the timed publish on ``topic_key``: stop the loop already
@@ -185,6 +204,9 @@ class TimedPublishRegistry:
         """Stop the loop registered for ``topic_key`` and unregister it.
         Returns True when a loop was registered, False when no timed publish
         runs on the topic. Synchronous: the caller may publish right after."""
+        message = self._pausing.pop(topic_key, None)
+        if message is not None:
+            message.send()  # it was asked for first, so it goes first
         signal = self._signals.pop(topic_key, None)
         if signal is None:
             return False
@@ -369,8 +391,7 @@ async def run_registered_timed_publish(
     unregister its successor. Used by both publishing tools; see the module
     docstring for the ordering guarantees this provides. ``sleep`` is a test
     injection point."""
-    async with registry.turn(topic_key):
-        signal = registry.begin(topic_key)
+    signal = registry.begin(topic_key)
     try:
         return await run_timed_publish_loop(
             publish,

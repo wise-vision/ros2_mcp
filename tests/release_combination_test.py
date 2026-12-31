@@ -19,6 +19,7 @@
 """
 
 import asyncio
+import itertools
 import json
 import subprocess
 import sys
@@ -197,26 +198,34 @@ def test_an_unknown_service_names_what_was_looked_for(fresh_server, services):
 # --- best-effort subscribers -------------------------------------------------------------------------
 
 ROBOT = """
+import sys
 import rclpy
 from std_msgs.msg import Float64
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy
 rclpy.init()
 node = rclpy.create_node("best_effort_robot")
 qos = QoSProfile(depth=100, reliability=QoSReliabilityPolicy.BEST_EFFORT)
-node.create_subscription(Float64, "/best_effort_cmd", lambda m: print(m.data, flush=True), qos)
+node.create_subscription(Float64, sys.argv[1], lambda m: print(m.data, flush=True), qos)
 rclpy.spin(node)
 """
 
 
+_topics = (f"/best_effort_cmd_{i}" for i in itertools.count())
+CMD = {"topic": None}
+
+
 @pytest.fixture
 def robot(fresh_server, tmp_path):
+    """A best-effort subscriber in its own process, on a topic of its own: a killed one stays in the graph for some
+    seconds, and the next test would take it for its robot."""
+    CMD["topic"] = next(_topics)
     fresh_server()
     out = tmp_path / "received"
     with open(out, "w") as sink:
-        process = subprocess.Popen([sys.executable, "-c", ROBOT], stdout=sink)
+        process = subprocess.Popen([sys.executable, "-c", ROBOT, CMD["topic"]], stdout=sink)
     node = tools_ros2.get_ros().node
     deadline = time.monotonic() + 15
-    while not node.count_subscribers("/best_effort_cmd"):
+    while not node.count_subscribers(CMD["topic"]):
         assert time.monotonic() < deadline
         time.sleep(0.05)
     time.sleep(1.0)
@@ -227,7 +236,7 @@ def robot(fresh_server, tmp_path):
 
 def _publish(value, **more):
     return _call(
-        "ros2_topic_publish", topic_name="/best_effort_cmd", message_type=FLOAT, data={"data": value}, **more
+        "ros2_topic_publish", topic_name=CMD["topic"], message_type=FLOAT, data={"data": value}, **more
     )
 
 
@@ -281,14 +290,14 @@ def test_a_drive_asked_for_after_a_stop_starts_after_it(robot):
 
 
 def _cancel():
-    return _call("ros2_topic_publish", topic_name="/best_effort_cmd", message_type=FLOAT, data={}, cancel_active_publish=True)
+    return _call("ros2_topic_publish", topic_name=CMD["topic"], message_type=FLOAT, data={}, cancel_active_publish=True)
 
 
 @pytest.mark.parametrize("several", [False, True], ids=["one topic", "several topics"])
 def test_a_cancel_stops_a_drive_that_was_asked_for_during_a_pause(robot, several):
     async def drive():
         if several:
-            config = {"topic_name": "/best_effort_cmd", "message_type": FLOAT, "data": {"data": 2.0}}
+            config = {"topic_name": CMD["topic"], "message_type": FLOAT, "data": {"data": 2.0}}
             return await srv.call_tool(
                 "ros2_publish_multiple_topics", {"topics": [{**config, "frequency": 50, "duration": 1.5}]}
             )
