@@ -49,7 +49,7 @@ const bundle = await build({
 });
 const appJs = bundle.outputFiles[0].text;
 
-export const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
 export async function waitFor(check, what, timeoutMs = 2000) {
   const end = Date.now() + timeoutMs;
