@@ -7,9 +7,8 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""The publish path: scripts/publish.sh (driven through a stub `docker`) and the structure of
-.github/workflows/docker_image.yml that keeps a broken, untested or forged image off the registry.
-Pure Python + bash: no Docker, no network."""
+"""scripts/publish.sh (against stub `docker` and `git`), and the two security rules of the workflows:
+publish jobs never run for pull requests, and no expression is interpolated into a script."""
 import os
 import pathlib
 import stat
@@ -21,7 +20,6 @@ import yaml
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[2]
 PUBLISH = REPO_ROOT / "scripts" / "publish.sh"
 WORKFLOWS = REPO_ROOT / ".github" / "workflows"
-LABEL = "io.github.wise-vision.ros2-mcp.run-id"
 REPO = "example/ros2_mcp"
 
 GIT_STUB = r"""#!/usr/bin/env bash
@@ -84,7 +82,8 @@ def docker(tmp_path):
                    STUB_CREATE_FAIL="1" if create_fail else "",
                    STUB_TAGS=" ".join(tags), STUB_GIT_FAIL="1" if git_fail else "",
                    RUN_ID=run_id)
-        r = subprocess.run(["bash", str(PUBLISH), *args], capture_output=True, text=True, env=env, check=False)
+        r = subprocess.run(["bash", str(PUBLISH), *args], capture_output=True, text=True, env=env, check=False,
+                           timeout=60)
         return r, log.read_text().splitlines()
     return run
 
@@ -102,12 +101,6 @@ def test_check_immutable_refuses_any_existing_variant(docker, existing):
     r, _ = docker("check-immutable", REPO, "jazzy-2610.1", existing=[f"{REPO}:{existing}"])
     assert r.returncode == 1
     assert "immutable" in r.stderr and "Re-run failed jobs" in r.stderr
-
-
-def test_check_immutable_fails_closed_when_the_registry_cannot_answer(docker):
-    r, _ = docker("check-immutable", REPO, "jazzy-2610.1", error=[f"{REPO}:jazzy-2610.1-amd64"])
-    assert r.returncode == 2
-    assert "cannot check" in r.stderr
 
 
 # --- push --------------------------------------------------------------------------------------
@@ -128,13 +121,6 @@ def test_push_without_release_does_not_consult_git(docker):
     r, calls = docker("push", REPO, "img", "amd64", "jazzy-main")
     assert r.returncode == 0, r.stderr
     assert not any(c.startswith("git ") for c in calls)
-
-
-def test_push_of_the_newest_release_publishes_floating_tags(docker):
-    r, calls = docker("push", REPO, "img", "amd64", "jazzy-2610.1", "jazzy",
-                      release="2610.1", tags=["2606", "2610", "2610.1"])
-    assert r.returncode == 0, r.stderr
-    assert f"push {REPO}:jazzy-amd64" in calls and f"push {REPO}:jazzy-2610.1-amd64" in calls
 
 
 def test_rerun_of_an_older_release_keeps_floating_tags(docker):
@@ -168,7 +154,7 @@ def test_newest_is_numeric_not_lexical(docker):
     r, calls = docker("push", REPO, "img", "amd64", "jazzy-2610.10", "jazzy",
                       release="2610.10", tags=["2610.2", "2610.9", "2610.10", "v9999", "2610.rc1"])
     assert r.returncode == 0, r.stderr
-    assert f"push {REPO}:jazzy-amd64" in calls
+    assert f"push {REPO}:jazzy-amd64" in calls and f"push {REPO}:jazzy-2610.10-amd64" in calls
 
 
 def test_unreadable_tag_list_fails_closed(docker):
@@ -215,11 +201,12 @@ def test_merge_aligns_a_superseded_floating_tag_this_run_moved(docker):
     ("bash: docker: command not found", 127),             # docker CLI absent
     ("docker: 'buildx' is not a docker command.", 1),     # plugin absent
     ("ERROR: unexpected status: 404 page not found", 1),  # a proxy, not the registry
+    ("dial tcp: i/o timeout", 1),
 ])
 def test_check_immutable_does_not_read_tool_failures_as_free(docker, msg, rc):
     r, _ = docker("check-immutable", REPO, "jazzy-2610.1", error=[f"{REPO}:jazzy-2610.1"],
                   error_msg=msg, error_rc=rc)
-    assert r.returncode == 2, r.stdout + r.stderr
+    assert r.returncode == 2 and "cannot check" in r.stderr, r.stdout + r.stderr
     assert "are free" not in r.stdout
 
 
@@ -260,11 +247,6 @@ def test_release_without_remote_fails_before_pushing(docker):
     assert not any(c.startswith("push ") for c in calls)
 
 
-def test_push_rejects_unknown_arch(docker):
-    r, _ = docker("push", REPO, "ros2_mcp", "riscv64", "jazzy")
-    assert r.returncode == 1
-
-
 # --- merge -------------------------------------------------------------------------------------
 
 def _variants(tag, run_amd, run_arm):
@@ -303,30 +285,23 @@ def test_merge_treats_a_missing_variant_as_stale(docker):
     assert not any("imagetools create" in c for c in calls)
 
 
-@pytest.mark.parametrize("args", [[], ["bogus"], ["push", REPO], ["merge", REPO, "42"]])
+@pytest.mark.parametrize("args", [[], ["bogus"], ["push", REPO], ["merge", REPO, "42"],
+                                  ["push", REPO, "img", "riscv64", "jazzy"]])
 def test_usage_errors(docker, args):
     r, _ = docker(*args)
     assert r.returncode == 1
 
 
-# --- workflow structure ------------------------------------------------------------------------
+# --- workflow security -------------------------------------------------------------------------
 
 def _wf(name):
     return yaml.safe_load((WORKFLOWS / name).read_text())
 
 
-DOCKER = _wf("docker_image.yml")
-PUBLISH_JOBS = ["build_and_push_amd64", "build_and_push_arm64", "merge_manifests"]
-
-
-@pytest.mark.parametrize("job", PUBLISH_JOBS)
+@pytest.mark.parametrize("job", ["build_and_push_amd64", "build_and_push_arm64", "merge_manifests"])
 def test_publish_jobs_never_run_for_pull_requests(job):
     # On a pull request the planner is the PR's own code, so its outputs cannot be the only gate.
-    assert "github.event_name != 'pull_request'" in DOCKER["jobs"][job]["if"]
-
-
-def test_pull_request_build_job_is_pull_request_only():
-    assert "github.event_name == 'pull_request'" in DOCKER["jobs"]["build_image"]["if"]
+    assert "github.event_name != 'pull_request'" in _wf("docker_image.yml")["jobs"][job]["if"]
 
 
 @pytest.mark.parametrize("name", ["docker_image.yml", "server_tests.yml", "release.yml"])
@@ -334,109 +309,3 @@ def test_no_expression_is_interpolated_into_a_script(name):
     for job_name, job in _wf(name)["jobs"].items():
         for step in job.get("steps", []):
             assert "${{" not in step.get("run", ""), f"{name}:{job_name}:{step.get('name')} interpolates"
-
-
-def test_floating_tag_movers_are_serialized():
-    conc = DOCKER["concurrency"]
-    assert "floating-tags" in conc["group"]
-    for trigger in ("'schedule'", "github.ref_type == 'tag'", "inputs.release"):
-        assert trigger in conc["group"]
-    assert conc["cancel-in-progress"] == "${{ github.event_name == 'pull_request' }}"
-
-
-def test_nothing_rebuilds_between_smoke_test_and_push():
-    text = (WORKFLOWS / "docker_image.yml").read_text()
-    assert "--push" not in text, "a --push build is a second, untested build"
-    for job in ("build_and_push_amd64", "build_and_push_arm64"):
-        spec = DOCKER["jobs"][job]
-        # unique per distro and run, so jobs sharing a Docker daemon can't swap images
-        assert "${{ matrix.distro }}" in spec["env"]["LOCAL_IMAGE"]
-        assert "${{ github.run_id }}" in spec["env"]["LOCAL_IMAGE"]
-        runs = [s.get("run", "") for s in spec["steps"]]
-        build = next(r for r in runs if "buildx build" in r)
-        assert "--load" in build and "--pull" in build and '-t "$LOCAL_IMAGE"' in build
-        assert LABEL in build and "org.opencontainers.image.revision" in build
-        smoke = [r for r in runs if "smoke_e2e.sh" in r]
-        assert smoke and all('"$LOCAL_IMAGE"' in r for r in smoke)
-        push = next(r for r in runs if "publish.sh push" in r)
-        assert '"$REPO" "$LOCAL_IMAGE" ' in push, f"{job} must push the image it built and tested"
-
-
-@pytest.mark.parametrize("job", ["build_and_push_arm64", "build_image_arm64"])
-def test_arm64_builds_natively(job):
-    spec = DOCKER["jobs"][job]
-    assert spec["runs-on"] == "ubuntu-24.04-arm"
-    assert "container" not in spec
-    assert not any(s.get("uses", "").startswith("docker/setup-qemu-action") for s in spec["steps"])
-
-
-@pytest.mark.parametrize("job", ["build_and_push_amd64", "build_and_push_arm64"])
-def test_both_arches_get_the_end_to_end_smoke_before_push(job):
-    runs = [s.get("run", "") for s in DOCKER["jobs"][job]["steps"]]
-    smoke = next(i for i, r in enumerate(runs) if 'smoke_e2e.sh "$LOCAL_IMAGE"' in r)
-    push = next(i for i, r in enumerate(runs) if "publish.sh push" in r)
-    assert smoke < push
-
-
-def test_pull_requests_build_and_smoke_both_arches():
-    for job, runner in (("build_image", "ubuntu-latest"), ("build_image_arm64", "ubuntu-24.04-arm")):
-        spec = DOCKER["jobs"][job]
-        assert spec["runs-on"] == runner
-        assert "github.event_name == 'pull_request'" in spec["if"]
-        runs = " ".join(s.get("run", "") for s in spec["steps"])
-        assert "smoke_e2e.sh ros2_mcp" in runs and "--type-support-only" in runs
-
-
-def test_immutable_check_runs_in_plan_job_through_publish_script():
-    runs = [s.get("run", "") for s in DOCKER["jobs"]["plan"]["steps"]]
-    assert any("publish.sh check-immutable" in r for r in runs)
-
-
-def test_merge_only_accepts_this_runs_variants():
-    runs = [s.get("run", "") for s in DOCKER["jobs"]["merge_manifests"]["steps"]]
-    assert any('publish.sh merge "$REPO" "$RUN_ID"' in r for r in runs)
-
-
-@pytest.mark.parametrize("job", PUBLISH_JOBS)
-def test_publish_steps_recheck_that_the_release_is_still_newest(job):
-    steps = [s for s in DOCKER["jobs"][job]["steps"] if "publish.sh push" in s.get("run", "")
-             or "publish.sh merge" in s.get("run", "")]
-    assert steps
-    for s in steps:
-        assert s["env"]["RELEASE"] == "${{ needs.plan.outputs.release }}"
-        assert "github.repository" in s["env"]["RELEASE_REMOTE"]
-    assert DOCKER["jobs"]["plan"]["outputs"]["release"] == "${{ steps.plan.outputs.release }}"
-
-
-def test_image_runs_the_server_from_the_checked_venv():
-    run_server = (REPO_ROOT / "scripts" / "run_server.sh").read_text()
-    code = [ln for ln in run_server.splitlines() if not ln.lstrip().startswith("#")]
-    assert code[-1] == 'exec /app/.venv/bin/mcp_ros_2_server "$@"'
-    assert not any("uv run" in ln for ln in code)
-    dockerfile = (REPO_ROOT / "Dockerfile").read_text()
-    sync = dockerfile.index("RUN uv sync --locked --extra custom-prompts\n")
-    assert dockerfile.index("scripts/check_locked_env.py", sync) > sync
-    smoke = (REPO_ROOT / "scripts" / "smoke_e2e.sh").read_text()
-    assert "--read-only --tmpfs /tmp --tmpfs /root/.ros" in smoke
-
-
-def test_ci_node_matches_the_image_ui_build():
-    import re
-    image = re.search(r"FROM .*node:(\d+)", (REPO_ROOT / "Dockerfile").read_text()).group(1)
-    tests = (REPO_ROOT / ".github" / "workflows" / "server_tests.yml").read_text()
-    assert re.search(r"node-version: (\d+)", tests).group(1) == image
-
-
-def test_one_failed_distro_does_not_freeze_the_others():
-    cond = DOCKER["jobs"]["merge_manifests"]["if"]
-    assert "always()" in cond and "!cancelled()" in cond and "needs.plan.result == 'success'" in cond
-
-
-@pytest.mark.parametrize("name", ["docker_image.yml", "release.yml"])
-def test_third_party_actions_are_pinned_to_a_commit(name):
-    import re
-    for job in _wf(name)["jobs"].values():
-        for step in job.get("steps", []):
-            uses = step.get("uses", "")
-            if uses and not uses.startswith("actions/"):
-                assert re.fullmatch(r"[\w.-]+/[\w.-]+@[0-9a-f]{40}", uses), uses

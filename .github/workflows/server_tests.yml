@@ -71,19 +71,17 @@ jobs:
 
     - name: Install dependencies
       run: |
-        # An apt mirror caught mid-sync fails the install for 5 to 21 minutes: retry, up to 4 attempts over about 25 minutes of waiting (see the script).
         # Rolling only: the image can be older than the apt repository, and installing on top of it is a
         # partial upgrade that breaks the message imports, so upgrade what is installed first (as the Dockerfile does).
-        # shellcheck disable=SC2016  # $ROS_DISTRO is expanded by the inner bash, on purpose
-        scripts/retry_on_mirror_sync.sh bash -c 'apt-get update \
-          && { [ "$ROS_DISTRO" != rolling ] || apt-get upgrade -y; } \
-          && apt-get install -y \
+        apt-get -o Acquire::Retries=3 update
+        if [ "$ROS_DISTRO" = rolling ]; then apt-get -o Acquire::Retries=3 upgrade -y; fi
+        apt-get -o Acquire::Retries=3 install -y \
           python3-pip \
           "ros-$ROS_DISTRO-example-interfaces" \
           "ros-$ROS_DISTRO-mavros-msgs" \
           "ros-$ROS_DISTRO-nav-msgs" \
           "ros-$ROS_DISTRO-sensor-msgs" \
-          ca-certificates'
+          ca-certificates
         # Ubuntu 24.04+ marks the system Python as externally managed (PEP 668).
         # Same uv as the image (Dockerfile: ghcr.io/astral-sh/uv:0.9.27).
         pip install "uv==0.9.27" || pip install "uv==0.9.27" --break-system-packages

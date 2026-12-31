@@ -82,13 +82,14 @@ for rmw in "${RMWS[@]}"; do
   fi
 
   log="$(mktemp)"
+  # No $SRC for the client: run_server.sh has to source ROS itself, as it does for users.
   # Named, so cleanup() also removes it when `timeout` kills only the docker CLI.
   # Read-only root (only /tmp and ROS's log dir writable): the server must not need to write
   # anywhere else, so `docker run --read-only` works for users.
   timeout 240 docker run --rm -i --name "$RUN_ID-client" "${common[@]}" \
     --read-only --tmpfs /tmp --tmpfs /root/.ros \
-    -e "SMOKE_TOPIC=$topic" -e "SMOKE_PAYLOAD=$payload" --entrypoint bash "$IMAGE" \
-    -c "$SRC && /app/.venv/bin/python /app/scripts/smoke_client.py" >"$log" 2>&1
+    -e "SMOKE_TOPIC=$topic" -e "SMOKE_PAYLOAD=$payload" \
+    --entrypoint /app/.venv/bin/python "$IMAGE" /app/scripts/smoke_client.py >"$log" 2>&1
   rc=$?
   # Pass needs both: exit 0 AND the client's final line (an early, silent exit 0 is not a pass).
   if [ "$rc" = 0 ] && grep -qx 'SMOKE OK' "$log"; then
