@@ -108,7 +108,8 @@ All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
   Cancelling that request stops all its topics at once.
 - `ros2_service_call` accepts remapped and relative service names, and checks the service it will really call.
 - The discovery wait of the first call no longer blocks other clients when that call is a publish.
-- `ros2_action_subscribe_feedback` and `ros2_action_subscribe_status` refuse a negative duration.
+- The subscribe tools (topics, action feedback, action status) refuse a negative or endless duration. An endless one
+  never returned.
 - The Docker images no longer contain `python3-pip`, `build-essential`, `python3-colcon-common-extensions` and
   `action-tutorials-interfaces`. Images built on top of ours have to install what they need.
 - For Python callers: `publish_to_topic` and `publish_multiple_topics` are coroutines now.
