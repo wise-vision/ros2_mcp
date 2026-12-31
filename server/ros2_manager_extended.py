@@ -14,7 +14,7 @@ import importlib
 from contextlib import ExitStack
 
 from .image_decode import open_compressed_image
-from .ros2_manager import ROS2Manager, TopicReceiver, receive_topics
+from .ros2_manager import ROS2Manager, TopicReceiver, _duration_error, receive_topics
 from .timed_publish import run_registered_timed_publish, validate_timed_publish_args
 import time
 import rclpy
@@ -87,6 +87,9 @@ class ExtendedROS2Manager:
                     continue
                 duration = config.get("duration")
                 limit = config.get("message_limit")
+                if duration is not None and (error := _duration_error("duration", duration)):
+                    result[name] = {"error": error}
+                    continue
                 if not duration and not limit:
                     duration = 5.0
 
@@ -206,11 +209,7 @@ class ExtendedROS2Manager:
     ) -> Dict[str, str]:
         results = {}
         base = self.base_manager
-        # Each topic's loop is an asyncio task registered in the same registry
-        # as ros2_topic_publish: a later publish on the same topic (or
-        # cancel_active_publish) stops it (that loop then just ends, this call
-        # still returns), and cancelling this request cancels every loop. See
-        # server/timed_publish.py.
+        # Same registry as ros2_topic_publish: a newer publish on a topic stops its loop, see server/timed_publish.py.
         registry = base._timed_publish_registry
 
         publishers = []  # publishers whose loops we must destroy at the end
@@ -250,7 +249,6 @@ class ExtendedROS2Manager:
                 msg_instance = msg_class()
                 set_message_fields(msg_instance, data)
 
-                # Key = the topic name as ROS resolved it (namespace, remaps).
                 topic_key = registry.key_for(base.node, topic_name)
                 # Registered now, not when the task gets to run: a stop may come first.
                 signal = registry.begin(topic_key)
@@ -278,8 +276,7 @@ class ExtendedROS2Manager:
                         pass
 
         try:
-            # A loop that is stopped early (a newer publish on that topic) ends normally and leaves its siblings
-            # alone. Cancelling this request cancels every loop at that moment, not one event loop step later.
+            # gather cancels every loop at once when this request is cancelled.
             outcomes = await asyncio.gather(*(task for _, task in loop_tasks), return_exceptions=True)
             for (topic_name, _), outcome in zip(loop_tasks, outcomes):
                 if isinstance(outcome, Exception):

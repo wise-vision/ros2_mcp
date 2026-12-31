@@ -40,14 +40,8 @@ async def execute_tool_handler(
 ) -> Sequence[TextContent | ImageContent | EmbeddedResource]:
     """Dispatch one tool call.
 
-    Handlers that define ``run_tool_async`` run natively on the event loop:
-    a timed ``ros2_topic_publish`` must live inside its request's own task so
-    that cancelling the request (a newer publish on the same topic, or an MCP
-    ``notifications/cancelled``) cancels the publish loop, and it must never
-    occupy one of ``asyncio.to_thread``'s bounded workers — otherwise a stop
-    call could queue behind timed publishes. Every other handler is sync and
-    blocking (service calls, subscribes with a duration), so it runs in a
-    worker thread to keep the event loop responsive.
+    Tools with ``run_tool_async`` (publishing) run on the event loop, in their request's task: they end when it is
+    cancelled, and a stop never waits for a free worker thread. The others block, so they run in a worker thread.
     """
     run_async = getattr(handler, "run_tool_async", None)
     if run_async is not None:

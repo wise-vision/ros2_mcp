@@ -488,8 +488,6 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
             cancel_result = ros.cancel_timed_publish(topic_name)
             return [TextContent(type="text", text=json.dumps(cancel_result, indent=2))]
 
-        # Runs on the event loop inside this request's task: see
-        # server/timed_publish.py for the stop/cancel ordering guarantees.
         publish_to_topic = await ros.publish_to_topic(
             topic_name,
             message_type,
