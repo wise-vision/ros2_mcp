@@ -13,6 +13,7 @@
 import asyncio
 import threading
 import time
+from concurrent.futures import Future
 
 import rclpy
 from rclpy.executors import MultiThreadedExecutor, SingleThreadedExecutor
@@ -27,13 +28,17 @@ def wait_for(condition, what: str, timeout: float = 15.0) -> None:
 
 
 def within(seconds: float, call):
-    """The call's result, or a failure if it is still blocked after ``seconds``."""
-    box: list = []
-    thread = threading.Thread(target=lambda: box.append(call()), daemon=True)
-    thread.start()
-    thread.join(seconds)
-    assert box, f"still blocked after {seconds} s"
-    return box[0]
+    """The call's result (or exception), or a failure if it is still blocked after ``seconds``."""
+    future: Future = Future()
+
+    def run():
+        try:
+            future.set_result(call())
+        except BaseException as e:
+            future.set_exception(e)
+
+    threading.Thread(target=run, daemon=True).start()
+    return future.result(seconds)
 
 
 class Listener:

@@ -107,6 +107,3 @@ def get_viewer_html_with_last_config() -> str:
     # event loop while ros2_viewer_app runs in a worker thread.
     config = get_last_viewer_config()
     return (_render_viewer_html(config) if config else None) or _read_viewer_html()
-
-
-ROS2_VIEWER_APP_HTML = _read_viewer_html()

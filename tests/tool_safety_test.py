@@ -119,3 +119,12 @@ def test_read_only_requested(env, argv, expected):
 
 def test_server_identity_is_ros2_mcp():
     assert srv.app.name == "ROS2 MCP"
+
+
+def test_read_only_mode_does_not_reveal_a_hidden_tool_that_is_also_unavailable(monkeypatch):
+    for name in ("ros2_topic_publish", "ros2_topic_list"):
+        monkeypatch.setattr(srv._all_tool_handlers[name], "unavailable_reason", lambda: "needs a package")
+    srv.configure_tools(read_only=True)
+    for name, answer in (("ros2_topic_publish", "Unknown tool"), ("ros2_topic_list", "needs a package")):
+        with pytest.raises(Exception, match=answer):
+            asyncio.run(srv.call_tool(name, {}))

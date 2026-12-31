@@ -122,7 +122,8 @@ slow_down(_trigger.Metaclass_Trigger_Request)
 rclpy.init()
 manager = ROS2Manager()
 deadline = time.monotonic() + 20
-while "/first_use_service" not in dict(manager.node.get_service_names_and_types()):
+names = {"/first_use_service", "/first_use/_action/send_goal"}
+while not names <= set(dict(manager.node.get_service_names_and_types())):
     assert time.monotonic() < deadline
     time.sleep(0.05)
 good, bad = [], []

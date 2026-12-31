@@ -95,6 +95,13 @@ def test_an_unparseable_requirement_is_reported_and_warned_about_without_crashin
     assert len(warnings) == 1 and "numpy ((( >=" in warnings[0]
 
 
+def test_the_real_lock_is_read():
+    """An empty answer would make the guard pass without checking anything."""
+    locked = cle.locked_versions((ROOT / "uv.lock").read_text())
+    assert {"numpy", "pillow", "mcp", "certifi"} <= set(locked)
+    assert all(versions for versions in locked.values()) and len(locked["numpy"]) == 2  # one per Python range
+
+
 def test_refuses_to_run_outside_a_venv(monkeypatch):
     monkeypatch.setattr(sys, "prefix", sys.base_prefix)
     assert cle.main(["x", str(ROOT / "uv.lock")]) == 2
