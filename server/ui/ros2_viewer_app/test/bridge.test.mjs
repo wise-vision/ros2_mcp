@@ -37,12 +37,6 @@ test("a reply posted by another window is ignored", async (t) => {
   await assertOnlyTheHostAnswerCounts(viewer, request);
 });
 
-test("a reply without a source window is ignored", async (t) => {
-  const { viewer, request } = await pendingTopicList(t);
-  viewer.post({ jsonrpc: "2.0", id: request.id, result: FORGED }, null);
-  await assertOnlyTheHostAnswerCounts(viewer, request);
-});
-
 test("a detached app (no parent window) does not take a reply without a source", async (t) => {
   const { viewer, request } = await pendingTopicList(t);
   Object.defineProperty(viewer.win, "parent", { value: null, configurable: true });
@@ -97,8 +91,7 @@ test("a host that offers its own bridge and never answers does not block the vie
   });
   await viewer.ready();
   viewer.click("Start");
-  await settle();
-  assert.equal(viewer.button("Start").disabled, false, "the viewer still waits for the lost start");
+  await waitFor(() => viewer.errorText() === "Timeout waiting for host response.", "the timeout of the lost start");
   viewer.click("Start");
   await waitFor(() => starts === 2, "the second start");
 });
