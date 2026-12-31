@@ -283,19 +283,6 @@ function normalizePlotMessage(msg: unknown): unknown {
   return normalizePlotValue(msg);
 }
 
-function summarizePlotMessage(msg: unknown): string {
-  if (msg === null) return "null";
-  if (msg === undefined) return "undefined";
-  if (typeof msg === "string") return `string:${msg.slice(0, 80)}`;
-  if (typeof msg === "number" || typeof msg === "boolean") return String(msg);
-  if (Array.isArray(msg)) return `array(len=${msg.length})`;
-  if (typeof msg === "object") {
-    const keys = Object.keys(msg as Record<string, unknown>).slice(0, 8);
-    return `object{${keys.join(",")}${keys.length >= 8 ? ",..." : ""}}`;
-  }
-  return typeof msg;
-}
-
 // drawPointCloud function removed - using 3D viewer instead
 
 // Components
@@ -749,8 +736,6 @@ function App() {
   const userSelectedFieldsRef = useRef(false);
   const plotHasConfigRef = useRef(false);
   const userModeRef = useRef(false);
-  const [debugLines, setDebugLines] = useState<string[]>([]);
-  const plotLogStateRef = useRef<{ lastMs: number; count: number }>({ lastMs: 0, count: 0 });
   const plotConfigTopicRef = useRef<string | null>(null);
   const [plotMaxPoints, setPlotMaxPoints] = useState<number>(PLOT_MAX_POINTS);
   const [plotWindowSec, setPlotWindowSec] = useState<number>(0);
@@ -801,14 +786,6 @@ function App() {
     }
     setStatus(text);
     setIsError(true);
-  }, []);
-
-  const logLine = useCallback((msg: string) => {
-    const stamp = new Date().toLocaleTimeString();
-    setDebugLines((prev) => {
-      const next = [...prev, `[${stamp}] ${msg}`];
-      return next.length > 200 ? next.slice(next.length - 200) : next;
-    });
   }, []);
 
   const applyRemoteConfig = useCallback((cfg?: ViewerConfig) => {
@@ -875,10 +852,9 @@ function App() {
         next.length > 0
       ) {
         setSelectedPaths([next[0]]);
-        logLine(`Auto-selected field: ${next[0]}`);
       }
     }
-  }, [logLine]);
+  }, []);
 
   const handleModeChange = useCallback((next: Mode) => {
     userModeRef.current = true;
@@ -955,13 +931,11 @@ function App() {
       mergePlotFields(schemaCacheRef.current.get(topicName) || []);
       setPlotSchemaLoading(false);
       setPlotSchemaError(null);
-      logLine(`Schema cache hit for ${topicName}`);
       return;
     }
     const reqId = ++schemaRequestRef.current;
     setPlotSchemaLoading(true);
     setPlotSchemaError(null);
-    logLine(`Loading schema for ${topicName} (${messageType})`);
     const collected: string[] = [];
     const seenTypes = new Set<string>();
 
@@ -972,15 +946,9 @@ function App() {
         const res = await callTool("ros2_get_message_fields", { message_type: typeStr });
         const txt = extractFirstText(res);
         const obj = JSON.parse(txt || "{}");
-        if (!obj || typeof obj !== "object" || obj.error) {
-          if (obj?.error) {
-            logLine(`Schema error for ${typeStr}: ${obj.error}`);
-          }
-          return null;
-        }
+        if (!obj || typeof obj !== "object" || obj.error) return null;
         return obj as Record<string, string>;
       } catch {
-        logLine(`Schema fetch failed for ${typeStr}`);
         return null;
       }
     };
@@ -1018,8 +986,7 @@ function App() {
     if (unique.length === 0) {
       setPlotSchemaError("No numeric fields found in schema.");
     }
-    logLine(`Schema fields for ${topicName}: ${unique.length}`);
-  }, [mergePlotFields, logLine]);
+  }, [mergePlotFields]);
 
   useEffect(() => {
     setPlotSeries((prev) => {
@@ -1035,7 +1002,6 @@ function App() {
 
   const refreshTopics = useCallback(async () => {
     try {
-      logLine("Refreshing topics...");
       const res = await callTool("ros2_topic_list", {});
       const txt = extractFirstText(res);
       const arr = JSON.parse(txt || "[]");
@@ -1047,12 +1013,10 @@ function App() {
         : [];
       setTopics(parsed);
       updateStatus("", false);
-      logLine(`Topics loaded: ${parsed.length}`);
     } catch (e) {
       updateStatus(e, true);
-      logLine("Failed to load topics.");
     }
-  }, [updateStatus, logLine]);
+  }, [updateStatus]);
 
   const showFrame = useCallback((reply: Reply, { view }: Wanted) => {
     const frame = reply as StreamFrame;
@@ -1082,32 +1046,8 @@ function App() {
       collectNumericPaths(normalized, "", paths, 0);
       mergePlotFields(paths);
       appendPlotPoints(normalized, frame.stamp);
-      const selected = selectedPathsRef.current;
-      if (selected.length > 0) {
-        const now = performance.now();
-        const lastState = plotLogStateRef.current;
-        if (lastState.count < 5 || now - lastState.lastMs > 1000) {
-          const samples = selected.slice(0, 4).map((path) => {
-            const raw = getValueByPath(normalized, path);
-            const num = toNumber(raw);
-            if (num !== null) {
-              return `${path}=${num.toFixed(4)}`;
-            }
-            if (raw === null || raw === undefined) {
-              return `${path}=null`;
-            }
-            return `${path}=${String(raw)}`;
-          });
-          logLine(`Plot sample: ${samples.join(", ")}`);
-          const anyNonNull = samples.some((s) => !s.endsWith("=null"));
-          if (!anyNonNull) {
-            logLine(`Plot raw: ${summarizePlotMessage(frame.message)}`);
-          }
-          plotLogStateRef.current = { lastMs: now, count: lastState.count + 1 };
-        }
-      }
     }
-  }, [mergePlotFields, appendPlotPoints, logLine]);
+  }, [mergePlotFields, appendPlotPoints]);
 
   // Every start and stop happens in here. Its callbacks must not depend on the render that created it.
   const [session] = useState(() =>
@@ -1122,7 +1062,6 @@ function App() {
       },
       onFrame: showFrame,
       onError: (error) => updateStatus(error, error !== null),
-      log: logLine,
     })
   );
 
@@ -1149,9 +1088,8 @@ function App() {
         setMode(inferred);
       }
     }
-    logLine(`Starting stream for ${selectedTopic} (${view})`);
     return session.want(wantedStream(topic, view));
-  }, [topics, selectedTopic, mode, session, updateStatus, logLine]);
+  }, [topics, selectedTopic, mode, session, updateStatus]);
 
   const stopStream = useCallback(() => {
     updateStatus(null);
@@ -1287,11 +1225,7 @@ function App() {
     plotTopicRef.current = selectedTopic;
     resetPlotState();
     const topic = topics.find((t) => t.name === selectedTopic);
-    if (topic?.type) {
-      loadSchemaFieldsForTopic(selectedTopic, topic.type);
-    } else {
-      logLine("Plot: selected topic has no type info.");
-    }
+    if (topic?.type) loadSchemaFieldsForTopic(selectedTopic, topic.type);
     const cfgFields = viewerConfig?.plotFields;
     if (cfgFields && cfgFields.length > 0 && plotConfigTopicRef.current !== selectedTopic) {
       const cleaned = Array.from(
@@ -1311,7 +1245,6 @@ function App() {
     topics,
     resetPlotState,
     loadSchemaFieldsForTopic,
-    logLine,
     viewerConfig,
     mergePlotFields,
   ]);
@@ -1341,7 +1274,6 @@ function App() {
             loadSchemaFieldsForTopic(selectedTopic, topic.type);
           } else {
             setPlotSchemaError("Topic type not available.");
-            logLine("Reload fields: missing topic type.");
           }
         }}
         loading={plotSchemaLoading}
@@ -1364,7 +1296,6 @@ function App() {
     topics,
     selectedTopic,
     loadSchemaFieldsForTopic,
-    logLine,
     plotMaxPoints,
     plotWindowSec,
   ]);
