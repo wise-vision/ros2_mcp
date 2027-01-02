@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -9,10 +9,13 @@
 #
 import typing as t
 from typing import TypedDict, Optional, List, Dict
+import asyncio
 import importlib
-from rclpy.task import Future
+from contextlib import ExitStack
 
-from .ros2_manager import ROS2Manager
+from .image_decode import IMAGE_MSG_TYPES, decode_image_messages
+from .ros2_manager import ROS2Manager, TopicReceiver, _duration_error, receive_topics
+from .timed_publish import run_registered_timed_publish, validate_timed_publish_args
 import time
 import rclpy
 from mcp.types import ImageContent
@@ -23,8 +26,6 @@ import io
 from nav_msgs.msg import OccupancyGrid
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.node import Node
-import threading
-from rclpy.qos import QoSDurabilityPolicy, QoSPresetProfiles, QoSReliabilityPolicy
 from rosidl_runtime_py.set_message import set_message_fields
 import math
 from sensor_msgs.msg import PointCloud2, PointField
@@ -45,8 +46,6 @@ class TopicPublishConfig(TypedDict):
 
 
 class ExtendedROS2Manager:
-    """Multi-topic pub/sub and image rendering (map, point cloud BEV) on top of ROS2Manager."""
-
     def __init__(self, base_manager: t.Optional[ROS2Manager] = None):
         if base_manager is None:
             from .tools_ros2 import get_ros
@@ -57,196 +56,91 @@ class ExtendedROS2Manager:
     def subscribe_multiple_topics(
         self, topic_configs: List[TopicSubscriptionConfig]
     ) -> dict:
-        """
-        Subscribes to multiple ROS2 topics concurrently.
-
-        :param topic_configs: List of dicts like:
-            {"name": str, "duration": float (optional), "message_limit": int (optional)}
-        :return: Dict mapping topic names to received messages and metadata
-        """
-        tmp_node = Node("mcp_multi_subscriber")
-        executor = SingleThreadedExecutor(context=tmp_node.context)
-        executor.add_node(tmp_node)
-
-        available_topics = tmp_node.get_topic_names_and_types()
-        topic_map = {name: types for name, types in available_topics}
-
         subscriptions = []
         result = {}
-        now = time.time()
 
-        for config in topic_configs:
-            name = config.get("name")
-            if not name:
-                result["<invalid_or_empty>"] = {"error": "Missing or empty topic name"}
-                continue
-            duration = config.get("duration")
-            limit = config.get("message_limit")
-            if not duration and not limit:
-                duration = 5.0
+        with ExitStack() as cleanup:
+            tmp_node = Node("mcp_multi_subscriber")
+            cleanup.callback(tmp_node.destroy_node)
+            executor = SingleThreadedExecutor(context=tmp_node.context)
+            cleanup.callback(executor.shutdown)
+            executor.add_node(tmp_node)
+            cleanup.callback(executor.remove_node, tmp_node)
 
-            if name not in topic_map or not topic_map[name]:
-                result[name] = {"error": f"Topic not found or has no types"}
-                continue
+            available_topics = tmp_node.get_topic_names_and_types()
+            topic_map = {name: types for name, types in available_topics}
 
-            msg_type_str = topic_map[name][0]
-            parts = msg_type_str.split("/")
-            if len(parts) < 2:
-                result[name] = {"error": f"Invalid msg type: {msg_type_str}"}
-                continue
+            for config in topic_configs:
+                name = config.get("name")
+                if not name:
+                    result["<invalid_or_empty>"] = {"error": "Missing or empty topic name"}
+                    continue
+                duration = config.get("duration")
+                limit = config.get("message_limit")
+                if duration is not None and (error := _duration_error("duration", duration)):
+                    result[name] = {"error": error}
+                    continue
+                if not duration and not limit:
+                    duration = 5.0
 
-            try:
-                module = importlib.import_module(f"{parts[0]}.msg")
-                msg_class = getattr(module, parts[-1])
-            except Exception as e:
-                result[name] = {"error": f"Import failed: {str(e)}"}
-                continue
+                if name not in topic_map or not topic_map[name]:
+                    result[name] = {"error": "Topic not found or has no types"}
+                    continue
 
-            received = []
-            future = Future()
-            qos = self.base_manager.get_qos_profile_for_topic(tmp_node, name)
+                msg_type_str = topic_map[name][0]
+                parts = msg_type_str.split("/")
+                if len(parts) < 2:
+                    result[name] = {"error": f"Invalid msg type: {msg_type_str}"}
+                    continue
 
-            def make_cb(topic_name, rec_list, fut, lim):
-                def _cb(msg):
-                    rec_list.append(msg)
-                    if lim and len(rec_list) >= lim and not fut.done():
-                        fut.set_result(True)
+                try:
+                    module = importlib.import_module(f"{parts[0]}.msg")
+                    msg_class = getattr(module, parts[-1])
+                except Exception as e:
+                    result[name] = {"error": f"Import failed: {str(e)}"}
+                    continue
 
-                return _cb
+                receiver = TopicReceiver(
+                    self.base_manager.get_qos_profile_for_topic,
+                    tmp_node, msg_class, name, duration, limit,
+                )
+                subscriptions.append(
+                    {"topic": name, "msg_type_str": msg_type_str, "receiver": receiver}
+                )
 
-            cb = make_cb(name, received, future, limit)
-            sub = tmp_node.create_subscription(msg_class, name, cb, qos)
-
-            subscriptions.append(
-                {
-                    "topic": name,
-                    "msg_type_str": msg_type_str,
-                    "msg_class": msg_class,
-                    "received": received,
-                    "future": future,
-                    "deadline": now + duration if duration else None,
-                    "subscription": sub,
-                }
-            )
-
-        try:
-            while rclpy.ok():
-                executor.spin_once(timeout_sec=0.1)
-                all_done = True
-                now = time.time()
-                for subscription in subscriptions:
-                    if subscription["future"].done():
-                        if subscription.get("subscription") is not None:
-                            tmp_node.destroy_subscription(subscription["subscription"])
-                            subscription["subscription"] = None
-                        continue
-                    if subscription["deadline"] and now >= subscription["deadline"]:
-                        subscription["future"].set_result(True)
-                    else:
-                        all_done = False
-                if all_done:
-                    break
-        finally:
-            executor.remove_node(tmp_node)
-            executor.shutdown()
-            tmp_node.destroy_node()
+            receive_topics(executor, [s["receiver"] for s in subscriptions])
 
         for subscription in subscriptions:
             topic = subscription["topic"]
             msg_type_str = subscription["msg_type_str"]
-            received = subscription["received"]
-            if msg_type_str == "sensor_msgs/msg/Image":
-                # process images into base64 PNGs
-                images = []
-                for ros_msg in received:
-                    if ros_msg.encoding not in ("rgb8", "bgr8", "rgba8"):
-                        images.append(
-                            {"error": f"Unsupported encoding: {ros_msg.encoding}"}
-                        )
-                        continue
-
-                    try:
-                        if ros_msg.encoding == "rgba8":
-                            img_array = np.frombuffer(
-                                ros_msg.data, dtype=np.uint8
-                            ).reshape((ros_msg.height, ros_msg.width, 4))
-                            pil_img = PILImage.fromarray(img_array, mode="RGBA")
-                        else:
-                            img_array = np.frombuffer(
-                                ros_msg.data, dtype=np.uint8
-                            ).reshape((ros_msg.height, ros_msg.width, 3))
-                            if ros_msg.encoding == "bgr8":
-                                img_array = img_array[..., ::-1]  # Convert BGR to RGB
-                            pil_img = PILImage.fromarray(img_array, mode="RGB")
-
-                        buffer = io.BytesIO()
-                        pil_img.save(buffer, format="PNG")
-                        image_bytes = buffer.getvalue()
-
-                        images.append(
-                            {
-                                "type": "image",
-                                "data": base64.b64encode(image_bytes).decode("utf-8"),
-                                "mimeType": "image/png",
-                            }
-                        )
-                    except Exception as e:
-                        images.append({"error": f"Failed to process image: {str(e)}"})
-
-                result[topic] = {"count": len(received), "messages": images}
-
-            elif msg_type_str == "sensor_msgs/msg/CompressedImage":
-                # process compressed images (jpeg/png) into base64 PNGs
-                images = []
-                for ros_msg in received:
-                    try:
-                        # ros_msg.format is e.g. "jpeg" or "jpeg; quality=90"; Pillow
-                        # detects the codec from the bytes, so it is not needed here.
-                        pil_img = PILImage.open(io.BytesIO(ros_msg.data))
-                        if pil_img.mode not in ("RGB", "RGBA"):
-                            pil_img = pil_img.convert("RGB")
-
-                        buffer = io.BytesIO()
-                        pil_img.save(buffer, format="PNG")
-                        image_bytes = buffer.getvalue()
-
-                        images.append(
-                            {
-                                "type": "image",
-                                "data": base64.b64encode(image_bytes).decode("utf-8"),
-                                "mimeType": "image/png",
-                            }
-                        )
-                    except Exception as e:
-                        images.append(
-                            {"error": f"Failed to process compressed image: {str(e)}"}
-                        )
-
-                result[topic] = {"count": len(received), "messages": images}
+            received = subscription["receiver"].received
+            if msg_type_str in IMAGE_MSG_TYPES:
+                result[topic] = {
+                    "count": len(received),
+                    "messages": decode_image_messages(msg_type_str, received),
+                }
             else:
                 result[topic] = {
-                    "count": len(subscription["received"]),
+                    "count": len(received),
                     "messages": [
                         self.base_manager.serialize_msg(messages)
-                        for messages in subscription["received"]
+                        for messages in received
                     ],
                 }
+            result[topic].update(subscription["receiver"].discovery_info())
 
         return result
 
-    def publish_multiple_topics(
+    async def publish_multiple_topics(
         self, configs: List[TopicPublishConfig]
     ) -> Dict[str, str]:
         results = {}
+        base = self.base_manager
+        registry = base._timed_publish_registry
 
-        def publish_loop(pub, msg_instance, freq, duration, topic_name):
-            interval = 1.0 / freq
-            end_time = time.time() + duration
-            while time.time() < end_time and self.base_manager.node.context.ok():
-                pub.publish(msg_instance)
-                time.sleep(interval)
-
-        threads = []
+        publishers = []
+        loop_tasks = []
+        signals = []
         for config in configs:
             topic_name = config.get("topic_name")
             msg_type = config.get("message_type")
@@ -264,36 +158,62 @@ class ExtendedROS2Manager:
                 results[topic_name] = f"Invalid message type: {e}"
                 continue
 
+            freq = 1.0 if config.get("frequency") is None else config["frequency"]
+            duration = 5.0 if config.get("duration") is None else config["duration"]
+            timing_error = validate_timed_publish_args(freq, duration)
+            if timing_error:
+                results[topic_name] = f"Invalid config: {timing_error}"
+                continue
+
+            pub = None
             try:
-                qos = self.base_manager.get_qos_for_publisher_topic(
-                    self.base_manager.node, topic_name
-                )
+                qos = base.get_qos_for_publisher_topic(base.node, topic_name)
                 if qos is None:
-                    pub = self.base_manager.node.create_publisher(
-                        msg_class, topic_name, 10
-                    )
+                    pub = base.node.create_publisher(msg_class, topic_name, 10)
                 else:
-                    pub = self.base_manager.node.create_publisher(
-                        msg_class, topic_name, qos
-                    )
+                    pub = base.node.create_publisher(msg_class, topic_name, qos)
                 msg_instance = msg_class()
                 set_message_fields(msg_instance, data)
-                freq = config.get("frequency", 1.0)
-                duration = config.get("duration", 5.0)
 
-                thread = threading.Thread(
-                    target=publish_loop,
-                    args=(pub, msg_instance, freq, duration, topic_name),
-                    daemon=True,
+                topic_key = registry.key_for(base.node, topic_name)
+                # Register before task starts so a stop arriving first is not missed.
+                signal = registry.begin(topic_key)
+                signals.append((topic_key, signal))
+                task = asyncio.create_task(
+                    run_registered_timed_publish(
+                        registry,
+                        topic_key,
+                        lambda pub=pub, msg=msg_instance: pub.publish(msg),
+                        frequency=freq,
+                        duration=duration,
+                        context_ok=base.node.context.ok,
+                        signal=signal,
+                    )
                 )
-                thread.start()
-                threads.append(thread)
+                loop_tasks.append((topic_name, task))
+                publishers.append(pub)
                 results[topic_name] = "Publishing started"
             except Exception as e:
                 results[topic_name] = f"Failed to publish: {e}"
+                if pub is not None:
+                    try:
+                        base.node.destroy_publisher(pub)
+                    except Exception:
+                        pass
 
-        for thread in threads:
-            thread.join()
+        try:
+            outcomes = await asyncio.gather(*(task for _, task in loop_tasks), return_exceptions=True)
+            for (topic_name, _), outcome in zip(loop_tasks, outcomes):
+                if isinstance(outcome, Exception):
+                    results[topic_name] = f"Failed to publish: {outcome}"
+        finally:
+            for topic_key, signal in signals:
+                registry.end(topic_key, signal)  # task cancelled before first step never runs its own finally
+            for pub in publishers:
+                try:
+                    base.node.destroy_publisher(pub)
+                except Exception:
+                    pass
         return results
 
     def get_single_map_from_topic(

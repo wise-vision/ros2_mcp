@@ -8,11 +8,11 @@
     "url": "https://github.com/wise-vision/ros2_mcp",
     "source": "github"
   },
-  "version": "2610",
+  "version": "2612",
   "packages": [
     {
       "registryType": "oci",
-      "identifier": "docker.io/wisevision/ros2_mcp:jazzy",
+      "identifier": "docker.io/wisevision/ros2_mcp:jazzy-2612",
       "transport": {
         "type": "stdio"
       },
@@ -70,6 +70,12 @@
           "value": "5.0"
         },
         {
+          "name": "MCP_ROS_SUBSCRIBE_DISCOVERY_SEC",
+          "description": "Max time (seconds) a new topic subscription waits for a publisher before its receive window starts (0 = no wait)",
+          "isRequired": false,
+          "value": "5.0"
+        },
+        {
           "name": "MCP_ROS_DISCOVERY_STABLE_SEC",
           "description": "Required 'no changes' window (seconds) before proceeding during discovery warm-up",
           "isRequired": false,
@@ -83,9 +89,8 @@
         },
         {
           "name": "MCP_ROS_DISCOVERY_DELAY_SEC",
-          "description": "Minimum delay (seconds) before the first tool proceeds (in addition to stability check)",
-          "isRequired": false,
-          "value": "0.0"
+          "description": "Minimum time (seconds) the first tool call waits for discovery (default: 3.5, but never more than MCP_ROS_DISCOVERY_TIMEOUT_SEC)",
+          "isRequired": false
         }
       ]
     }

@@ -30,9 +30,9 @@ import os, sys, pathlib, importlib
 from dataclasses import dataclass
 from importlib.metadata import entry_points
 try:
-    import tomllib as toml  # py311+
+    import tomllib as toml
 except (ModuleNotFoundError, ImportError):
-    import tomli as toml     # py310 fallback
+    import tomli as toml
 import argparse
 
 
@@ -48,12 +48,7 @@ def _pkg_version(name: str) -> str:
 
 
 def _resolve_server_version() -> str:
-    """The ROS2 MCP release reported in MCP ``serverInfo.version``.
-
-    Without an explicit version the MCP SDK reports its own version, which
-    clients log as if it were ours. Prefer installed package metadata; fall
-    back to pyproject.toml for source checkouts that are not installed.
-    """
+    """Report our version in serverInfo.version instead of the MCP SDK's."""
     from importlib.metadata import PackageNotFoundError
 
     try:
@@ -75,7 +70,6 @@ READ_ONLY_FLAG = "--read-only"
 
 
 def read_only_requested(environ=None, argv=None) -> bool:
-    """True when read-only mode is requested via ``--read-only`` or ``ROS2_MCP_READONLY``."""
     environ = os.environ if environ is None else environ
     argv = sys.argv if argv is None else argv
     if READ_ONLY_FLAG in argv[1:]:
@@ -84,21 +78,28 @@ def read_only_requested(environ=None, argv=None) -> bool:
     return val is not None and val.strip().lower() in ("1", "true", "yes", "on")
 
 
-# Every tool this server can offer, in registration order.
 _all_tool_handlers: dict[str, toolhandler.ToolHandler] = {}
-# Tools actually registered (visible to list_tools / call_tool).
 tool_handlers: dict[str, toolhandler.ToolHandler] = {}
 _read_only = False
 
 
 def _allowed(name: str) -> bool:
-    # Read-only fails closed: only tools explicitly reviewed as read-only are registered.
+    # Fail closed: read-only registers only explicitly listed READ_ONLY_TOOLS.
     return not _read_only or name in tool_safety.READ_ONLY_TOOLS
+
+
+def _offered(handler: toolhandler.ToolHandler) -> bool:
+    return _allowed(handler.name) and handler.unavailable_reason() is None
+
+
+def all_tool_handlers() -> dict[str, toolhandler.ToolHandler]:
+    """Every known tool handler, including unavailable ones (for docs)."""
+    return dict(_all_tool_handlers)
 
 
 def add_tool_handler(tool_class: toolhandler.ToolHandler):
     _all_tool_handlers[tool_class.name] = tool_class
-    if _allowed(tool_class.name):
+    if _offered(tool_class):
         tool_handlers[tool_class.name] = tool_class
     else:
         tool_handlers.pop(tool_class.name, None)
@@ -112,15 +113,14 @@ def get_tool_handler(name: str) -> toolhandler.ToolHandler | None:
 
 
 def configure_tools(read_only: bool) -> None:
-    """(Re)build the registered tool set. In read-only mode mutating tools are not registered."""
     global _read_only
     _read_only = bool(read_only)
     tool_handlers.clear()
     for name, handler in _all_tool_handlers.items():
-        if _allowed(name):
+        if _offered(handler):
             tool_handlers[name] = handler
     if _read_only:
-        hidden = sorted(set(_all_tool_handlers) - set(tool_handlers))
+        hidden = sorted(name for name in _all_tool_handlers if not _allowed(name))
         logging.warning("Read-only mode: not registering %s", ", ".join(hidden))
 
 
@@ -157,15 +157,12 @@ configure_tools(read_only_requested())
 
 @app.list_tools()
 async def list_tools() -> list[Tool]:
-    """List available tools."""
-
     tools: list[Tool] = []
     for th in tool_handlers.values():
         tool = th.get_tool_description()
         if getattr(th, "ui_only", False):
-            meta = getattr(tool, "_meta", None) or {}
-            meta = {**meta, "ui_only": True}
-            tool._meta = meta
+            # Use tool.meta (wire "_meta"): pydantic drops assignments to tool._meta.
+            tool.meta = {**(tool.meta or {}), "ui_only": True}
         tools.append(tool)
     return tools
 
@@ -180,19 +177,20 @@ async def call_tool(
 
         tool_handler = get_tool_handler(name)
         if not tool_handler:
-            raise ValueError(f"Unknown tool: {name}")
+            # Missing-dep tools explain why; read-only hidden tools stay unknown.
+            known = _all_tool_handlers.get(name)
+            reason = known.unavailable_reason() if known and _allowed(name) else None
+            raise ValueError(reason or f"Unknown tool: {name}")
 
-        return tool_handler.run_tool(arguments)
+        return await toolhandler.execute_tool_handler(tool_handler, arguments)
     except Exception as e:
         logging.error(traceback.format_exc())
         logging.error(f"Error during call_tool: {e}")
         raise RuntimeError(f"Caught Exception. Error: {str(e)}")
 
-# Prompts
 from . import prompthandler
 from . import prompts_ros2
 
-# Prompts handlers
 _prompt_handlers: dict[str, "prompthandler.BasePromptHandler"] = {}
 
 
@@ -287,7 +285,6 @@ def _ensure_sys_path(path: str | None):
         sys.path.insert(0, rp)
 
 def _load_custom_prompts_via_entry_points() -> int:
-    """Loading plugins installed as packages (Git/extras) via entry points."""
     count = 0
     for ep in entry_points().select(group="mcp_ros_2.prompts"):
         try:
@@ -306,7 +303,6 @@ def _load_custom_prompts_via_entry_points() -> int:
     return count
 
 def _load_custom_prompts_from_local(module_name: str) -> int:
-    """Loading from local folder (path given)."""
     mod = importlib.import_module(module_name)
     loaded = 0
     if hasattr(mod, "register_prompts"):
@@ -350,7 +346,6 @@ def _maybe_load_custom_prompts():
 
 _maybe_load_custom_prompts()
 
-# Functions to handle list and getting prompts
 @app.list_prompts()
 async def handle_list_prompts() -> list[Prompt]:
     return [ph.get_prompt_description() for ph in list_prompt_handlers()]
@@ -370,7 +365,6 @@ async def handle_get_prompt(
         raise RuntimeError(f"Caught Exception. Error: {str(e)}")
 
 
-# Resources (for MCP clients that support opening resources / Apps)
 @app.list_resources()
 async def handle_list_resources() -> list[Resource]:
     return [
@@ -381,7 +375,6 @@ async def handle_list_resources() -> list[Resource]:
             mimeType="text/html;profile=mcp-app",
         )
         ,
-        # Backward compatibility for clients that cached older URIs.
         Resource(
             uri="ros2-viewer://app",
             name="ROS 2 Viewer (legacy URI)",

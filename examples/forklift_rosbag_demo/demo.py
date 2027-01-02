@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -28,7 +28,6 @@ bag except the default topic name (override with --topic).
 
 import argparse
 import asyncio
-import json
 import os
 import sys
 
@@ -39,7 +38,6 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
 
 
 def _text(result) -> str:
-    """Join the text parts of a tools/call result; note non-text parts."""
     parts = []
     for c in result.content:
         if getattr(c, "type", None) == "text":

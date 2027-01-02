@@ -8,34 +8,59 @@
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 from collections.abc import Sequence
-from typing import Optional
 from mcp.types import (
     Tool,
     TextContent,
     ImageContent,
     EmbeddedResource,
-    LoggingLevel,
 )
 
+import importlib.util
+import asyncio
+import weakref
 import json
+import threading
+
 from . import toolhandler
 from . import ros2_manager
+from .timed_publish import (
+    MAX_PUBLISH_DURATION_SEC,
+    MAX_PUBLISH_FREQUENCY_HZ,
+    PUBLISH_ACK_TIMEOUT_SEC,
+)
 
 _ros_instance = None
+# Guard first-call singleton init across concurrent worker threads.
+_ros_instance_lock = threading.Lock()
 
 
 def get_ros() -> ros2_manager.ROS2Manager:
     global _ros_instance
     if _ros_instance is None or not _ros_instance.node.context.ok():
-        import rclpy
+        with _ros_instance_lock:
+            if _ros_instance is None or not _ros_instance.node.context.ok():
+                import rclpy
 
-        if not rclpy.ok():
-            raise RuntimeError(
-                "rclpy is not initialized. Make sure rclpy.init() was called in main()."
-            )
-        _ros_instance = ros2_manager.ROS2Manager()
+                if not rclpy.ok():
+                    raise RuntimeError(
+                        "rclpy is not initialized. Make sure rclpy.init() was called in main()."
+                    )
+                _ros_instance = ros2_manager.ROS2Manager()
     _ros_instance.warm_up_discovery()
     return _ros_instance
+
+
+# Per-loop lock so calls arriving during discovery warmup proceed in arrival order.
+_arrivals: weakref.WeakKeyDictionary = weakref.WeakKeyDictionary()
+
+
+async def without_blocking(get):
+    """Run initial ROS discovery off the event loop so other clients stay served."""
+    async with _arrivals.setdefault(asyncio.get_running_loop(), asyncio.Lock()):
+        ros = _ros_instance
+        if ros is not None and ros.node.context.ok() and ros._discovery_warmed_up:
+            return get()
+        return await asyncio.to_thread(get)
 
 
 class ROS2TopicList(toolhandler.ToolHandler):
@@ -129,6 +154,15 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
                         "description": "Whether to call the service even if some fields are missing",
                         "default": False,
                     },
+                    "timeout_sec": {
+                        "type": "number",
+                        "description": (
+                            "Seconds to wait for the service's reply, a positive number "
+                            f"(default {ros2_manager.SERVICE_CALL_TIMEOUT_SEC:g}). "
+                            "After a timeout the service may still carry the request out."
+                        ),
+                        "default": ros2_manager.SERVICE_CALL_TIMEOUT_SEC,
+                    },
                 },
                 "required": ["service_name", "service_type", "fields"],
             },
@@ -142,14 +176,20 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
         force_call = args.get("force_call")
 
         ros = get_ros()
-        # Check if service exists
+        try:
+            resolved_name = ros.resolve_service_name(service_name)
+        except Exception as e:
+            error = {"error": f"Invalid service name {service_name!r}: {e}"}
+            return [TextContent(type="text", text=json.dumps(error, indent=2))]
         available_services = [srv["service_name"] for srv in ros.list_services()]
-        if service_name not in available_services:
-            return {"error": f"Service '{service_name}' is not available."}
-        # Get required fields
+        if resolved_name not in available_services:
+            asked = f"'{service_name}'" + (f" (here '{resolved_name}')" if resolved_name != service_name else "")
+            error = {"error": f"Service {asked} is not available."}
+            return [TextContent(type="text", text=json.dumps(error, indent=2))]
         required_fields = ros.get_request_fields(service_type)
         if "error" in required_fields:
-            return {"error": required_fields["error"]}
+            error = {"error": required_fields["error"]}
+            return [TextContent(type="text", text=json.dumps(error, indent=2))]
 
         missing_fields = [key for key in required_fields if key not in fields]
 
@@ -157,9 +197,23 @@ class ROS2ServiceCall(toolhandler.ToolHandler):
             message = f"You're missing fields: {missing_fields}. "
             message += "Would you like to call the service anyway (set 'force_call' = true) or add more inputs?"
             return [TextContent(type="text", text=json.dumps(message, indent=2))]
-        response = ros.call_service(service_name, service_type, fields)
+        response = ros.call_service(service_name, service_type, fields, timeout_sec=args.get("timeout_sec"))
 
         return [TextContent(type="text", text=json.dumps(response, indent=2))]
+
+
+SUBSCRIBE_DISCOVERY_NOTE = (
+    "A new subscription first waits up to MCP_ROS_SUBSCRIBE_DISCOVERY_SEC (default 5 seconds) for a publisher; "
+    "the receive window starts after that. The reply reports discovery_wait_s (time until a publisher was "
+    "matched; on Humble until one was visible, followed by up to 1 second to connect) and publisher_count."
+)
+
+
+def format_discovery(result: dict) -> str:
+    return (
+        f"\npublisher_count={result['publisher_count']} ({result['publisher_count_source']}), "
+        f"discovery_wait_s={result['discovery_wait_s']}"
+    )
 
 
 class ROS2TopicSubscribe(toolhandler.ToolHandler):
@@ -169,7 +223,8 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="""Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.
+            description=f"""Subscribe to a ROS 2 topic by name collecting messages for a given time or count limit.
+            {SUBSCRIBE_DISCOVERY_NOTE}
             Before **every** use of this tool, the agent must call 'ros2_topic_list'
             to ensure it has the latest available topics""",
             inputSchema={
@@ -181,7 +236,7 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
                     },
                     "duration": {
                         "type": "number",
-                        "description": "If provided, collects messages for this many seconds.",
+                        "description": "If provided, collects messages for this many seconds after discovery.",
                     },
                     "message_limit": {
                         "type": "integer",
@@ -209,7 +264,6 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
 
         outputs: list[TextContent | ImageContent] = []
 
-        # Handle error case
         if isinstance(result, dict) and "error" in result:
             outputs.append(
                 TextContent(
@@ -219,19 +273,14 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
             )
             return outputs
 
-        # Handle messages
         messages = result if isinstance(result, list) else result.get("messages", [])
         count = len(messages) if isinstance(result, list) else result.get("count", 0)
-        
-        outputs.append(
-            TextContent(
-                type="text",
-                text=f"[{topic_name}] {count} messages received."
-            )
-        )
+        summary = f"[{topic_name}] {count} messages received."
+        if isinstance(result, dict) and "discovery_wait_s" in result:
+            summary += format_discovery(result)
+        outputs.append(TextContent(type="text", text=summary))
 
         for i, msg in enumerate(messages):
-            # Check if message is an image
             if (
                 isinstance(msg, dict)
                 and msg.get("type") == "image"
@@ -246,17 +295,28 @@ class ROS2TopicSubscribe(toolhandler.ToolHandler):
                     )
                 )
             else:
-                # Regular text message
                 formatted = json.dumps({f"{topic_name}#{i}": msg}, indent=2)
                 outputs.append(TextContent(type="text", text=formatted))
 
         return outputs
 
 
-# Legacy support for wisevision_data_black_box
 class ROS2GetMessages(toolhandler.ToolHandler):
     def __init__(self):
         super().__init__("ros2_get_messages_stored_in_influx_data_base")
+
+    def unavailable_reason(self) -> str | None:
+        try:
+            spec = importlib.util.find_spec("lora_msgs.srv")
+        except Exception:
+            spec = None
+        if spec is not None and spec.origin:  # a bare source directory has no origin
+            return None
+        return (
+            f"{self.name} needs the lora_msgs package from the WiseVision Data Black Box "
+            "(https://github.com/wise-vision/wisevision_data_black_box), which is not available here. "
+            "Build and source it, then restart the server."
+        )
 
     def get_tool_description(self):
         return Tool(
@@ -350,10 +410,24 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="""Publish a message to a ROS 2 topic by name and message type using provided field values.
+            description=f"""Publish a message to a ROS 2 topic by name and message type using provided field values.
             Supports single publish (default) or continuous publishing at a specified frequency for a duration.
             Before **every** use of this tool, the agent must call 'ros2_topic_list' and 'ros2_interface_list'
-            to ensure the latest available topics and message types are known.""",
+            to ensure the latest available topics and message types are known.
+
+            Continuous publishing (frequency + duration) keeps this request open for the whole duration
+            while the server keeps serving other tool calls. Only one continuous publish runs per topic
+            at a time. A running continuous publish is stopped by publishing to the same topic again —
+            e.g. a zero-velocity command — or by calling this tool with cancel_active_publish=true;
+            the stopped call then returns a normal result with status "stopped" (and stopped_by
+            "newer_publish" or "cancel_active_publish") and the stop message is guaranteed to be
+            the last published message. Cancelling this request also stops the loop. The topic is
+            matched by the name ROS resolves, so a relative and an absolute name of the same topic
+            stop each other.
+            duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds and frequency at
+            {MAX_PUBLISH_FREQUENCY_HZ:g} Hz.
+
+            A single publish waits (without blocking the server, for at most {PUBLISH_ACK_TIMEOUT_SEC:g} s) until reliable subscribers acknowledged the message and reports "acknowledged": true means "no reliable subscriber is still missing the message", not "somebody received it", and false adds a "warning" while status stays "published". "subscribers" is how many were connected when the message went out: 0 means nobody received it.""",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -371,18 +445,24 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
                     },
                     "frequency": {
                         "type": "number",
-                        "description": "Optional: Publish frequency in Hz (messages per second). If provided with duration, publishes repeatedly.",
+                        "maximum": MAX_PUBLISH_FREQUENCY_HZ,
+                        "description": f"Optional: Publish frequency in Hz (messages per second, maximum {MAX_PUBLISH_FREQUENCY_HZ:g}). If provided with duration, publishes repeatedly.",
                     },
                     "duration": {
                         "type": "number",
-                        "description": "Optional: Duration in seconds for continuous publishing. Must be used with frequency parameter.",
+                        "maximum": MAX_PUBLISH_DURATION_SEC,
+                        "description": f"Optional: Duration in seconds for continuous publishing (maximum {MAX_PUBLISH_DURATION_SEC:g}). Must be used with frequency parameter.",
+                    },
+                    "cancel_active_publish": {
+                        "type": "boolean",
+                        "description": "Optional: When true, stop an active continuous publish on topic_name instead of publishing. The other arguments are ignored; reuse them from the original call.",
                     },
                 },
                 "required": ["topic_name", "message_type", "data"],
             },
         )
 
-    def run_tool(self, args: dict) -> Sequence[TextContent | EmbeddedResource]:
+    async def run_tool_async(self, args: dict) -> Sequence[TextContent | EmbeddedResource]:
 
         topic_name = args.get("topic_name")
         message_type = args.get("message_type")
@@ -390,10 +470,15 @@ class ROS2TopicPublish(toolhandler.ToolHandler):
         frequency = args.get("frequency")
         duration = args.get("duration")
 
-        ros = get_ros()
-        publish_to_topic = ros.publish_to_topic(
-            topic_name, 
-            message_type, 
+        ros = await without_blocking(get_ros)
+
+        if args.get("cancel_active_publish"):
+            cancel_result = ros.cancel_timed_publish(topic_name)
+            return [TextContent(type="text", text=json.dumps(cancel_result, indent=2))]
+
+        publish_to_topic = await ros.publish_to_topic(
+            topic_name,
+            message_type,
             data,
             frequency=frequency,
             duration=duration
@@ -609,7 +694,7 @@ class ROS2ActionRequestResult(toolhandler.ToolHandler):
         action_name = args.get("action_name")
         action_type = args.get("action_type")
         goal_id_hex = args.get("goal_id_hex")
-        timeout_sec = args.get("timeout_sec", 60.0)  # can be None
+        timeout_sec = args.get("timeout_sec", 60.0)
         wait_for_service_sec = float(args.get("wait_for_service_sec", 3.0))
 
         ros = get_ros()

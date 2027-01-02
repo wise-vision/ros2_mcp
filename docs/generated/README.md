@@ -1,7 +1,8 @@
 # Generated tool reference
 
 `tools.json` and `tools.md` are **generated** by `scripts/gen_tool_docs.py` from the tool
-registry in `server/server.py` (`tool_handlers`, filled by `add_tool_handler(...)` at import).
+registry in `server/server.py` (`all_tool_handlers()`, filled by `add_tool_handler(...)` at import).
+Every tool is listed, also one the generating environment does not offer (the history tool without `lora_msgs`).
 Do not edit them by hand. The `docs-gen` CI job (`.github/workflows/docs_gen.yml`) fails when
 they are out of date.
 
@@ -16,7 +17,7 @@ docker run --rm -v "$PWD":/ws -w /ws \
   ros:jazzy-ros-base bash -lc '
     set -e
     apt-get update -qq && apt-get install -y -qq python3-pip git \
-      ros-jazzy-example-interfaces ros-jazzy-mavros-msgs ros-jazzy-action-tutorials-interfaces
+      ros-jazzy-example-interfaces ros-jazzy-mavros-msgs
     pip install -q --break-system-packages uv
     uv sync --dev -q --python /usr/bin/python3
     . /opt/ros/jazzy/setup.sh
@@ -40,8 +41,8 @@ Other modes:
 
 `tools.json` carries a `provenance` object with these fields:
 
-- `release`: the ROS2 MCP release (`YYMM`) the docs describe. It is the release tag at HEAD
-  when there is one, else the `pyproject.toml` version when that is a `YYMM` release (release
+- `release`: the ROS2 MCP release (`YYMM`, or `YYMM.N` for another release that month) the docs describe. It is the release tag at HEAD
+  when there is one, else the `pyproject.toml` version when that is a release (release
   prep bumps it before tagging, so tagging does not change the stamp), else the nearest release
   tag, else `unreleased`. `tools.md` shows this with the short source commit.
 - `package_version`: the version from `pyproject.toml` (also reported as MCP `serverInfo.version`).
@@ -56,5 +57,4 @@ above) in the `tool-docs` artifact for the docs site.
 
 ## Mutating flag
 
-`mutating` comes from `server.tool_safety.is_mutating(name)` when that module exists. Until then it
-is `"unknown"`. Regenerate after `server/tool_safety.py` lands.
+`mutating` comes from `server.tool_safety.is_mutating(name)`.

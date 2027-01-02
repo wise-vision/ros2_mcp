@@ -5,6 +5,7 @@
 [![License: MPL-2.0](https://img.shields.io/badge/License-MPL--2.0-brightgreen)](LICENSE)
 ![ROS 2 Humble](https://img.shields.io/badge/ROS%202-Humble-blue)
 ![ROS 2 Jazzy](https://img.shields.io/badge/ROS%202-Jazzy-purple)
+![ROS 2 Lyrical](https://img.shields.io/badge/ROS%202-Lyrical-teal)
 ![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue)
 [![Docker pulls](https://img.shields.io/docker/pulls/wisevision/ros2_mcp?logo=docker)](https://hub.docker.com/r/wisevision/ros2_mcp)
 [![Discord](https://img.shields.io/badge/Discord-Join%20Us-5865F2?logo=discord)](https://discord.gg/9aSw6HbUaw)
@@ -18,7 +19,7 @@
 
 Every tool is free and open source. [Commercial support](#-commercial-support--integration) is available if you want help putting it on a real machine.
 
-## ⚡ Quickstart (30 seconds, Docker)
+## ⚡ Quickstart (Docker)
 
 You need Docker and an MCP client. ROS 2 itself does not have to be installed: the image contains it.
 
@@ -36,6 +37,8 @@ docker run -d --name demo-robot ros:jazzy-ros-base bash -c \
   'source /opt/ros/jazzy/setup.bash && ros2 topic pub -r 2 /chatter std_msgs/msg/String "{data: hello from the robot}"'
 ```
 
+Robot running on this machine or on your network, not in a container? On Docker's default network the server only discovers other containers. On Linux, add `--network host` to the `docker run` command, and pass the robot's DDS settings if it uses any (for example `-e ROS_DOMAIN_ID=7`). Discovery still depends on your DDS and network setup.
+
 Prefer `uv`? On a machine with ROS 2 installed and sourced (the server needs `rclpy`; use the Python that matches your distro, e.g. 3.12 on Jazzy):
 
 ```bash
@@ -44,8 +47,6 @@ uvx --python /usr/bin/python3 --from git+https://github.com/wise-vision/ros2_mcp
 ```
 
 Remove `-e ROS2_MCP_READONLY=1` (or the `--read-only` flag) only when you want the agent to be able to move things; see [Security](#-security-read-only-mode). Client-specific setup (VS Code Copilot, Claude Desktop, Warp, Codex CLI, custom messages): [installation guide](installation/README.md). Docs: [wisevision.tech/docs](https://wisevision.tech/docs/).
-
-> `mcp/ros2` in Docker's official MCP catalog (13,750 pulls at the time of writing) is built by Docker and lags our releases: it was last updated on 2026-02-04 and predates read-only mode. `wisevision/ros2_mcp` is built and pushed by this repository's CI and is the one the commands above use.
 
 ## 🧰 Tools
 
@@ -58,20 +59,38 @@ Remove `-e ROS2_MCP_READONLY=1` (or the `--read-only` flag) only when you want t
 | **Services** | ⚠ `ros2_service_call` |
 | **Actions** | ⚠ `ros2_send_action_goal` (optionally waits for the result), `ros2_action_request_result`, `ros2_action_subscribe_feedback`, `ros2_action_subscribe_status`, ⚠ `ros2_cancel_action_goal` |
 | **Perception** | `ros2_get_map_as_image` (`nav_msgs/OccupancyGrid` to PNG), `ros2_get_pointcloud_as_bev` (`sensor_msgs/PointCloud2` to bird's-eye-view PNG) |
-| **History** | `ros2_get_messages_stored_in_influx_data_base` (past messages from the [WiseVision Data Black Box](https://github.com/wise-vision/wisevision_data_black_box), an [InfluxDB](https://www.influxdata.com)-based alternative to [Rosbag2](https://github.com/ros2/rosbag2)) |
+| **History** | `ros2_get_messages_stored_in_influx_data_base` (past messages from the [WiseVision Data Black Box](https://github.com/wise-vision/wisevision_data_black_box), an [InfluxDB](https://www.influxdata.com)-based alternative to [Rosbag2](https://github.com/ros2/rosbag2); listed only where its `lora_msgs` package is installed, as it is in the Docker images) |
 | **Viewer app** | `ros2_viewer_app`, `ros2_viewer_config`, `ros2_stream_start`, `ros2_stream_next`, `ros2_stream_next_image`, `ros2_stream_stop` (interactive image / point cloud / plot viewer for MCP clients that support Apps; the stream tools also serve clients that cannot render it) |
 
 Also included: four built-in [prompts](#-prompts), automatic QoS selection for topics, nested message fields, and custom message types (source your package before starting; see the [installation guide](installation/README.md#add-custom-messages)).
 
 ## 🧭 Supported ROS 2 distributions
 
-| Distro | Status |
-|---|---|
-| **Jazzy Jalisco** (Ubuntu 24.04, Python 3.12) | Supported. Tests run in CI on `ros:jazzy-ros-base`; Docker image `wisevision/ros2_mcp:jazzy`. |
-| **Humble Hawksbill** (Ubuntu 22.04, Python 3.10) | Supported. Tests run in CI on `ros:humble-ros-base`; Docker image `wisevision/ros2_mcp:humble`. |
-| Iron, Kilted, Rolling | Not tested and not shipped. It may work from source; we make no promise. [Open an issue](https://github.com/wise-vision/ros2_mcp/issues) if you need one. |
+| Distro | Ubuntu · Python | ROS EOL | Status | Image tags (`wisevision/ros2_mcp`, amd64 + arm64) |
+|---|---|---|---|---|
+| **Lyrical Luth** | 26.04 · 3.14 | May 2031 | ✅ Supported (LTS) | `:lyrical` · `:lyrical-<release>` · `:latest` |
+| **Jazzy Jalisco** | 24.04 · 3.12 | May 2029 | ✅ Supported (LTS) · default | `:jazzy` · `:jazzy-<release>` |
+| **Humble Hawksbill** | 22.04 · 3.10 | May 2027 | ✅ Supported (LTS) | `:humble` · `:humble-<release>` |
+| **Rolling Ridley** | 26.04 · 3.14 | rolling | 🧪 Experimental (best-effort) | `:rolling` · `:rolling-main` |
+| Kilted Kaiju | 24.04 · 3.12 | Dec 2026 | ❌ Not shipped (short-term) | — |
 
-ROS 1 is not supported (the server uses `rclpy`). Python 3.10 or newer.
+Use the same ROS 2 distribution as your robot (ROS 2 nodes cannot talk across distributions). Every LTS is supported until its ROS EOL; short-term releases are skipped, and Rolling is best-effort. ROS 1 is not supported; Python 3.10+ is required. Lyrical and Rolling images are published from release `2612` on.
+
+Images include common message stacks (Nav2, MAVROS, MoveIt, ros2_control, vision_msgs) where released for that distro (skipped packages are listed in `/etc/ros2_mcp/skipped-packages`).
+
+**Testing:** CI runs unit tests inside `ros:<distro>-ros-base` and end-to-end smoke tests against a live publisher container for `rmw_fastrtps_cpp`, `rmw_cyclonedds_cpp` and `rmw_zenoh_cpp` on both `amd64` and `arm64` before pushing. Run the smoke test locally with `scripts/smoke_test.sh <image> [rmw]`.
+
+### 🏷️ Docker image tags
+
+| Tag | What it is | When it changes | Use it for |
+|---|---|---|---|
+| `:jazzy` (any LTS distro) | Latest release for that distro | Each release, plus weekly base-image rebuilds | Most users: match your robot's distro and get tested updates |
+| `:jazzy-2612`, `:jazzy-2612.1` | That exact release | Never (immutable) | Reproducible setups: catalogs, CI, staged fleet rollouts |
+| `:jazzy-main` | Latest `main` branch | Every merge to `main` | Testing unreleased fixes |
+| `:latest` | Newest LTS (`:lyrical`) | Whenever `:lyrical` moves | Quick tries when distro does not matter |
+| `:rolling` | Latest release on Rolling | Each release and weekly (best-effort) | Rolling users |
+
+Every tag is multi-arch (`amd64` + `arm64`; `-amd64` / `-arm64` tags exist for every tag except `:latest`). Releases use `YYMM` (or `YYMM.N` for same-month releases). For a bit-for-bit pin, use the digest (`wisevision/ros2_mcp@sha256:…`).
 
 ## 🆚 How it compares
 
@@ -80,7 +99,7 @@ Other open-source ROS MCP servers exist. They make different trade-offs; pick by
 | | **ROS2 MCP** (this repo) | [robotmcp/ros-mcp-server](https://github.com/robotmcp/ros-mcp-server) | [LCAS/ros2_mcp](https://github.com/LCAS/ros2_mcp) |
 |---|---|---|---|
 | How it reaches ROS | `rclpy`, directly on the ROS 2 graph (runs where ROS 2 is sourced, or in the Docker image) | `rosbridge` WebSocket; the MCP server can run on a different machine from the robot | ROS 2 package built in your colcon workspace |
-| ROS versions | ROS 2 Humble, Jazzy | ROS 1 and ROS 2 | ROS 2 Humble, Iron, Jazzy (per its README) |
+| ROS versions | ROS 2 Humble, Jazzy, Lyrical | ROS 1 and ROS 2 | ROS 2 Humble, Iron, Jazzy (per its README) |
 | Install | Docker image `wisevision/ros2_mcp`, or `uvx`/`uv` from git | `uvx ros-mcp` (on PyPI) | `git clone`, `rosdep`, `colcon build`; Docker Compose with an SSE endpoint |
 | Transports | stdio, Streamable HTTP, SSE | stdio, `http`, `streamable-http` (`--transport`) | SSE endpoint documented |
 | Read-only mode | Yes: mutating tools are not registered, and a test enforces the classification | No such switch found in its code; tools carry the MCP `readOnlyHint` annotation | Its README lists observation features only |
@@ -88,7 +107,6 @@ Other open-source ROS MCP servers exist. They make different trade-offs; pick by
 | Nodes and parameters | **No** dedicated tools yet | Yes (node and parameter tools) | Node listing |
 | Images and maps | Image topics as PNG, occupancy-grid map, point-cloud bird's-eye view | Image tool | Image retrieval for VLM analysis |
 | License | MPL-2.0 | Apache-2.0 | Apache-2.0 |
-| GitHub stars | 90 | 1,493 | 9 |
 
 When to pick another one: you need **ROS 1**, node or parameter tools, or you want the MCP server **off the robot** with only rosbridge exposed there: use `robotmcp/ros-mcp-server`. We do not claim to be better on every axis. What we offer: native `rclpy` access (no bridge process between the agent and DDS), a read-only mode that fails closed (a tool is registered in that mode only if it was explicitly reviewed as read-only, and a test fails when a new tool is unclassified), images, maps and point clouds returned as PNGs, the complete action lifecycle (goal, result, feedback, status, cancel), and commercial support if you need it. Something here is wrong or out of date? [Open an issue](https://github.com/wise-vision/ros2_mcp/issues) and we will fix it.
 
@@ -105,6 +123,7 @@ What users ask for that is **not** in ROS2 MCP today. No dates; open an issue or
 
 If you are an agent (or building one) using this server:
 
+- **Match the robot's distro.** Use `wisevision/ros2_mcp:<distro>` with the robot's ROS 2 distribution (`ros2 doctor --report` or `echo $ROS_DISTRO` on the robot shows it); ROS 2 nodes can't talk across distributions. Pin `:<distro>-<release>` if you write a config someone else will run later.
 - **Discover before you act.** Call `ros2_topic_list`, `ros2_service_list`, `ros2_list_actions` and `ros2_interface_list`, then `ros2_get_message_fields` for the exact message type, before any publish, service call or action goal. Do not guess field names.
 - **Prefer read-only.** If `ros2_topic_publish`, `ros2_service_call`, `ros2_send_action_goal` are absent from `list_tools`, the operator started the server in read-only mode; do not try to work around it.
 - **Mutating tools move real machines.** Confirm intent with the human before calling a ⚠ tool, start with small values and a short duration, and keep `ros2_cancel_action_goal` in mind.
@@ -140,7 +159,7 @@ An agent connected to a real robot can move it. Start the server in **read-only 
 ```bash
 ROS2_MCP_READONLY=1 uv run mcp_ros_2_server      # env var
 uv run mcp_ros_2_server --read-only              # or CLI flag
-docker run -i --rm -e ROS2_MCP_READONLY=1 mcp/ros2
+docker run -i --rm -e ROS2_MCP_READONLY=1 wisevision/ros2_mcp:jazzy   # Docker
 ```
 
 In read-only mode the tools that change robot state are **not registered at all**: they do not appear in `list_tools`, and calling one returns an `Unknown tool` error. The hidden tools are:
@@ -173,7 +192,7 @@ docker run --rm -p 127.0.0.1:8123:8123 \
 | `--host` | `ROS2_MCP_HOST` | `127.0.0.1` | `0.0.0.0` inside a container |
 | `--port` | `ROS2_MCP_PORT` | `8123` | |
 | `--allowed-host HOST[:PORT]` | `ROS2_MCP_ALLOWED_HOSTS` | localhost only on a loopback bind | accepted `Host` headers (DNS-rebinding protection); repeatable / comma-separated; `*` matches any port |
-| `--stateless`, `--json-response` | | off | no per-client session state; plain JSON instead of an event stream |
+| `--stateless`, `--json-response` | | off | no per-client session state (so the Viewer App does not keep its last config between requests); plain JSON instead of an event stream |
 
 > ⚠️ **There is no authentication.** Anyone who can reach the port can use every tool, including publishing to topics. Keep it on loopback or a private network, put an authenticating reverse proxy in front of anything wider, and consider [read-only mode](#-security-read-only-mode). The server prints a warning when it binds to a non-loopback address.
 
@@ -182,9 +201,32 @@ docker run --rm -p 127.0.0.1:8123:8123 \
 If the first tool call returns an incomplete list of topics/services right after container start, DDS discovery may still be in progress.
 The server performs a one-time warm-up on the first tool call in container environments; tune it via:
 
+- `MCP_ROS_DISCOVERY_DELAY_SEC` (default: `3.5`): the shortest wait. With less, a fresh server can miss a
+  subscriber, and its first message does not reach it.
 - `MCP_ROS_DISCOVERY_STABLE_SEC` (default: `1.0`)
 - `MCP_ROS_DISCOVERY_TIMEOUT_SEC` (default: `5.0`)
 - `MCP_ROS_DISCOVERY_WARMUP=false` to disable
+
+## 📡 Subscribe discovery wait
+
+Each `ros2_topic_subscribe` and `ros2_subscribe_multiple_topics` call creates a new subscription to an
+already listed topic, and that subscription has to find the publisher before the requested `duration`
+starts, inside and outside Docker.
+
+- `MCP_ROS_SUBSCRIBE_DISCOVERY_SEC` (default: `5.0`, `0` = no wait): the longest a new subscription waits.
+  It is separate from the warm-up's `MCP_ROS_DISCOVERY_TIMEOUT_SEC`.
+- If no publisher is visible yet, the server waits for one. The first publisher that appears during the wait or
+  the window is matched with its own QoS (best effort, latched).
+- Humble cannot tell whether a subscription is connected, so once a publisher is visible the server listens
+  for up to 1 second more (never past the limit), or until the first message, before the window starts.
+- Messages received while waiting count toward `message_limit`. With only a count limit, a silent topic can
+  still wait indefinitely.
+- `ros2_subscribe_multiple_topics` waits for its topics in parallel; each window starts when its topic is ready.
+
+For each topic the reply includes `discovery_wait_s` and `publisher_count` at the end of discovery (or of the call, if there was none until then). On newer
+ROS 2 releases the count reflects DDS matches (`matched`); on Humble it is graph visibility (`graph`), and
+`discovery_wait_s` is the time until the publisher was visible. If the count is unavailable, the tool reports
+`None` and continues receiving messages.
 
 ## 🤖 Prompts
 ### 📘 Want to create a custom prompt? [Check the guide here](docs/CREATE_PROMPT.md)
@@ -246,7 +288,7 @@ Upon launching, the Inspector will display a URL that you can access in your bro
 
 ## 🤝 Contributing
 
-Contributions are welcome. Check the [open issues](https://github.com/wise-vision/ros2_mcp/issues), open a pull request, or drop by our [Discord](https://discord.gg/9aSw6HbUaw) to discuss ideas first. See [`AGENTS.md`](AGENTS.md) for dev setup and tests. By participating you agree to our [Code of Conduct](CODE_OF_CONDUCT.md).
+Contributions are welcome. Check the [open issues](https://github.com/wise-vision/ros2_mcp/issues), open a pull request, or drop by our [Discord](https://discord.gg/9aSw6HbUaw) to discuss ideas first. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for branches and releases, and [`AGENTS.md`](AGENTS.md) for dev setup and tests. By participating you agree to our [Code of Conduct](CODE_OF_CONDUCT.md).
 
 ## 📚 Origins
 

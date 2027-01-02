@@ -2,69 +2,72 @@ name: WiseVision MCP Server Tests
 
 on:
   pull_request:
-    branches:
-      - dev
-      - main
-      - 'stabilization/**'
+    branches: [dev, main, 'stabilization/**']
   schedule:
     - cron: '0 22 * * *'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: server-tests-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   test:
     name: test (${{ matrix.ros_distro }})
     runs-on: ubuntu-latest
-
+    timeout-minutes: 45
+    continue-on-error: ${{ matrix.ros_distro == 'rolling' }}
     strategy:
       fail-fast: false
       matrix:
-        ros_distro: [humble, jazzy]
-
+        ros_distro: [humble, jazzy, lyrical, rolling]
     container:
       image: ros:${{ matrix.ros_distro }}-ros-base
-
     env:
       PYTHONPATH: .
-      # Use the distro's system Python (3.10 on Humble, 3.12 on Jazzy) so rclpy's C extensions
-      # load; .python-version pins 3.10, which would make uv fetch the wrong interpreter on Jazzy.
+      # Use the distro's Python so rclpy's C extensions load (overrides .python-version).
       UV_PYTHON: /usr/bin/python3
-      # ROS puts launch_testing pytest plugins on PYTHONPATH; the tests do not use them and
-      # on Jazzy they fail plugin validation against the pytest version in uv.lock.
+      UV_PYTHON_DOWNLOADS: never
+      # Avoid ROS launch_testing pytest11 plugin validation errors under pytest>=9.
       PYTEST_DISABLE_PLUGIN_AUTOLOAD: '1'
 
     steps:
-    - name: Checkout code
-      uses: actions/checkout@v5
+    - uses: actions/checkout@v5
 
     - name: Install dependencies
       run: |
-        apt-get update && apt-get install -y \
+        apt-get -o Acquire::Retries=3 update
+        if [ "$ROS_DISTRO" = rolling ]; then apt-get -o Acquire::Retries=3 upgrade -y; fi
+        apt-get -o Acquire::Retries=3 install -y \
           python3-pip \
-          python3-colcon-common-extensions \
-          ros-${{ matrix.ros_distro }}-example-interfaces \
-          ros-${{ matrix.ros_distro }}-mavros-msgs \
-          ros-${{ matrix.ros_distro }}-action-tutorials-interfaces \
-          ros-${{ matrix.ros_distro }}-nav-msgs \
-          ros-${{ matrix.ros_distro }}-sensor-msgs \
-          curl \
-          ca-certificates \
-          gnupg
-        curl -fsSL https://deb.nodesource.com/setup_20.x | bash -
-        apt-get install -y nodejs
-        # Jazzy (Ubuntu 24.04) marks the system Python as externally managed (PEP 668).
-        pip install uv || pip install uv --break-system-packages
+          "ros-$ROS_DISTRO-example-interfaces" \
+          "ros-$ROS_DISTRO-mavros-msgs" \
+          "ros-$ROS_DISTRO-nav-msgs" \
+          "ros-$ROS_DISTRO-sensor-msgs" \
+          ca-certificates
+        pip install "uv==0.9.27" || pip install "uv==0.9.27" --break-system-packages
 
-    - name: Create and sync uv virtual environment
-      run: |
-        uv venv .venv
-        uv sync --dev  # installs deps from uv.lock
+    - uses: actions/setup-node@v4
+      with:
+        node-version: 20
 
-    - name: Build ROS 2 Viewer UI
+    - name: Sync Python environment
       run: |
-        cd server/ui/ros2_viewer_app
+        # --system-site-packages exposes ROS Debian deps (e.g. empy on Lyrical+).
+        uv venv --system-site-packages .venv
+        uv sync --locked --dev
+
+    - name: Build and test ROS 2 Viewer UI
+      working-directory: server/ui/ros2_viewer_app
+      run: |
         npm ci
         npm run build
+        npm test
 
     - name: Run tests
       run: |
-        . /opt/ros/${{ matrix.ros_distro }}/setup.sh
-        uv run pytest
+        # shellcheck disable=SC1090,SC1091
+        . "/opt/ros/$ROS_DISTRO/setup.sh"
+        uv run --locked pytest

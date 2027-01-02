@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -8,26 +8,7 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-"""Generate ROS2 MCP tool reference docs from the REAL tool registry.
-
-Imports ``server.server`` (which registers every tool handler at import time
-via ``add_tool_handler``) and reads ``server.server.tool_handlers``. Each
-handler's ``get_tool_description()`` is pure metadata, so no ROS graph is
-needed, but importing the server pulls in ``rclpy``: run inside a sourced
-ROS 2 (Jazzy) environment. See docs/generated/README.md.
-
-Outputs (in --out-dir, default docs/generated):
-  tools.json  sorted, indent=2, trailing newline, with a provenance stamp
-  tools.md    Starlight-friendly reference page
-
---check regenerates to a temp dir and exits 1 with a unified diff when the
-committed files differ (drift gate). Provenance is ignored by --check unless
---strict-provenance is given (used on release tags).
-
-Provenance: release (the release tag at HEAD, else pyproject's YYMM version,
-else the nearest release tag), package_version (pyproject), source_sha (last
-commit touching server/ or pyproject.toml) and git_describe of that commit.
-"""
+"""Generate ROS2 MCP tool reference docs from the REAL tool registry."""
 from __future__ import annotations
 
 import argparse
@@ -38,7 +19,6 @@ import pathlib
 import re
 import subprocess
 import sys
-import tempfile
 from typing import Any, Callable, Mapping
 
 REPO_ROOT = pathlib.Path(__file__).resolve().parents[1]
@@ -46,17 +26,13 @@ DEFAULT_OUT = REPO_ROOT / "docs" / "generated"
 FILES = ("tools.json", "tools.md")
 SOURCE_PATHS = ("server", "pyproject.toml")
 MUTATING_BADGE = "⚠ mutates robot state"
-RELEASE_GLOB = "[0-9][0-9][0-9][0-9]"
-RELEASE_RE = re.compile(r"^[0-9]{4}$")
-
-# --------------------------------------------------------------------------
-# Registry + metadata
-# --------------------------------------------------------------------------
+# Exact globs for YYMM / YYMM.N so `git describe` never matches non-release tags (e.g. 2610.10-rc1).
+RELEASE_GLOBS = ("[0-9][0-9][0-9][0-9]", "[0-9][0-9][0-9][0-9].[1-9]", "[0-9][0-9][0-9][0-9].[1-9][0-9]")
+RELEASE_RE = re.compile(r"^[0-9]{4}(\.[1-9][0-9]?)?$")
+RELEASE_MATCH = [arg for glob in RELEASE_GLOBS for arg in ("--match", glob)]
 
 
 def load_registry() -> Mapping[str, Any]:
-    """Import the real server module and return its tool handler registry."""
-    # Deterministic output: never load optional custom prompt plugins.
     os.environ["MCP_CUSTOM_PROMPTS"] = "false"
     os.environ["MCP_PROMPTS_LOCAL"] = "false"
     if str(REPO_ROOT) not in sys.path:
@@ -68,7 +44,7 @@ def load_registry() -> Mapping[str, Any]:
         import server.server as srv  # noqa: WPS433
     finally:
         sys.argv = saved_argv
-    return srv.tool_handlers
+    return srv.all_tool_handlers()
 
 
 def load_is_mutating() -> Callable[[str], bool] | None:
@@ -80,7 +56,6 @@ def load_is_mutating() -> Callable[[str], bool] | None:
 
 
 def _normalize(obj: Any) -> Any:
-    """Round-trip through JSON so schemas are plain, key-sorted data."""
     return json.loads(json.dumps(obj, sort_keys=True, ensure_ascii=False))
 
 
@@ -112,44 +87,38 @@ def _run_git(root: pathlib.Path, *args: str) -> str:
 
 
 def is_release(ref: str) -> bool:
-    """Release tags follow the ``YYMM`` scheme (see CHANGELOG.md and release.yml)."""
     return bool(RELEASE_RE.match(ref or ""))
 
 
-def resolve_release(root: pathlib.Path, package_version: str) -> str:
-    """The ROS2 MCP release the docs belong to.
+def release_key(tag: str) -> tuple[int, int]:
+    yymm, _, n = tag.partition(".")
+    return int(yymm), int(n or 0)
 
-    1. HEAD carries a release tag: that tag (what a tag build must stamp).
-    2. pyproject's version is a release (``YYMM``): that version. Release prep
-       bumps it before tagging, so the stamp does not change when the tag lands.
-    3. Otherwise the nearest release tag in HEAD's history, else ``unreleased``.
-    """
+
+def resolve_release(root: pathlib.Path, package_version: str) -> str:
+    """Precedence: release tag at HEAD > release pyproject version > newest merged release tag > unreleased."""
     at_head = [t for t in _run_git(root, "tag", "--points-at", "HEAD").split() if is_release(t)]
     if at_head:
-        return sorted(at_head)[-1]
+        return max(at_head, key=release_key)
     if is_release(package_version):
         return package_version
-    nearest = _run_git(root, "describe", "--tags", "--abbrev=0", "--match", RELEASE_GLOB, "HEAD")
-    return nearest if is_release(nearest) else "unreleased"
+    merged = _run_git(root, "tag", "--list", "--merged", "HEAD")
+    released = [t for t in merged.split() if is_release(t)] if merged != "unknown" else []
+    return max(released, key=release_key) if released else "unreleased"
 
 
 def _describe_source(root: pathlib.Path, source_sha: str) -> str:
-    """``git describe`` of the source commit against the releases BEFORE it.
-
-    Tags that point at the source commit itself are excluded, so tagging a
-    release does not rewrite the stamp of docs generated just before it (the
-    strict tag gate compares them byte for byte).
-    """
+    """Describe source_sha excluding tags on source_sha itself so tagging does not alter the stamp."""
     if source_sha == "unknown":
         return "unknown"
     own = [t for t in _run_git(root, "tag", "--points-at", source_sha).split() if t != "unknown"]
     excludes = [arg for t in own for arg in ("--exclude", t)]
-    return _run_git(root, "describe", "--tags", "--always", "--match", RELEASE_GLOB, *excludes, source_sha)
+    return _run_git(root, "describe", "--tags", "--always", *RELEASE_MATCH, *excludes, source_sha)
 
 
 def compute_provenance(root: pathlib.Path = REPO_ROOT) -> dict:
     try:
-        import tomllib as toml  # py311+
+        import tomllib as toml
     except ImportError:  # pragma: no cover
         import tomli as toml  # type: ignore
     try:
@@ -157,9 +126,7 @@ def compute_provenance(root: pathlib.Path = REPO_ROOT) -> dict:
             version = str(toml.load(f)["project"]["version"])
     except (OSError, KeyError):
         version = "unknown"
-    # The stamp names the last commit that changed the documented source, not
-    # HEAD: committed docs cannot contain their own commit SHA, and docs-only
-    # commits must not invalidate the stamp. Needs full history (fetch-depth 0).
+    # Last commit touching SOURCE_PATHS (not HEAD), so docs-only commits keep the stamp; needs fetch-depth 0.
     source_sha = _run_git(root, "log", "-1", "--format=%H", "--", *SOURCE_PATHS) or "unknown"
     describe = _describe_source(root, source_sha)
     return {
@@ -168,11 +135,6 @@ def compute_provenance(root: pathlib.Path = REPO_ROOT) -> dict:
         "git_describe": describe,
         "source_sha": source_sha,
     }
-
-
-# --------------------------------------------------------------------------
-# Rendering
-# --------------------------------------------------------------------------
 
 
 def render_json(tools: list[dict], provenance: dict) -> str:
@@ -267,17 +229,11 @@ def render_md(tools: list[dict], provenance: dict) -> str:
         out += ["", "<details><summary>Input schema (JSON)</summary>", "", "```json"]
         out += json.dumps(schema, indent=2, ensure_ascii=False).split("\n")
         out += ["```", "", "</details>"]
-    # collapse any accidental trailing blank lines to exactly one newline
     return "\n".join(out).rstrip("\n") + "\n"
 
 
 def render(tools: list[dict], provenance: dict) -> dict[str, str]:
     return {"tools.json": render_json(tools, provenance), "tools.md": render_md(tools, provenance)}
-
-
-# --------------------------------------------------------------------------
-# Drift gate
-# --------------------------------------------------------------------------
 
 
 def _strip_provenance(name: str, text: str) -> str:
@@ -296,25 +252,23 @@ def _strip_provenance(name: str, text: str) -> str:
 
 def check(out_dir: pathlib.Path, rendered: dict[str, str], strict_provenance: bool) -> int:
     drift = False
-    with tempfile.TemporaryDirectory() as td:
-        for name, fresh in rendered.items():
-            (pathlib.Path(td) / name).write_text(fresh, encoding="utf-8")
-            path = out_dir / name
-            committed = path.read_text(encoding="utf-8") if path.exists() else ""
-            a, b = committed, fresh
-            if not strict_provenance:
-                a, b = _strip_provenance(name, a), _strip_provenance(name, b)
-            if a != b:
-                drift = True
-                sys.stdout.writelines(
-                    difflib.unified_diff(
-                        a.splitlines(keepends=True),
-                        b.splitlines(keepends=True),
-                        fromfile=f"a/{name} (committed)",
-                        tofile=f"b/{name} (regenerated)",
-                    )
+    for name, fresh in rendered.items():
+        path = out_dir / name
+        committed = path.read_text(encoding="utf-8") if path.exists() else ""
+        a, b = committed, fresh
+        if not strict_provenance:
+            a, b = _strip_provenance(name, a), _strip_provenance(name, b)
+        if a != b:
+            drift = True
+            sys.stdout.writelines(
+                difflib.unified_diff(
+                    a.splitlines(keepends=True),
+                    b.splitlines(keepends=True),
+                    fromfile=f"a/{name} (committed)",
+                    tofile=f"b/{name} (regenerated)",
                 )
-                sys.stdout.write("\n")
+            )
+            sys.stdout.write("\n")
     if drift:
         print(
             "DRIFT: committed tool docs differ from the registry. Regenerate with "

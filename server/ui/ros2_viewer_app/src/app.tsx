@@ -1,5 +1,5 @@
 /*
- * Copyright (C) 2025 wisevision
+ * Copyright (C) 2026 wisevision
  *
  * SPDX-License-Identifier: MPL-2.0
  *
@@ -8,23 +8,18 @@
  * file, You can obtain one at https://mozilla.org/MPL/2.0/.
  */
 
-import { render, ComponentChildren } from "preact";
-import { memo } from "preact/compat";
-import { useState, useEffect, useRef, useCallback, useMemo } from "preact/hooks";
+import { render } from "preact";
+import { useState, useEffect, useLayoutEffect, useRef, useCallback } from "preact/hooks";
 import { callTool, extractFirstText } from "./mcp-bridge";
+import { createStreamSession, Reply, StreamState, Wanted } from "./stream-session";
 import { PointCloudViewer3D, PointCloudData } from "./PointCloudViewer3D";
 
-// Types
 interface Topic {
   name: string;
   type: string;
 }
 
-interface StreamResponse {
-  session_id?: string;
-  error?: string;
-  available?: boolean;
-  seq?: number;
+interface StreamFrame extends Reply {
   message?: unknown;
   data?: string;
   mimeType?: string;
@@ -33,23 +28,18 @@ interface StreamResponse {
   pointCount?: number;
   stamp?: { sec: number; nanosec: number };
   frame_id?: string;
-  rx_count?: number;
-  last_rx_age_sec?: number;
-  last_error?: string;
 }
 
 type Mode = "image" | "pointcloud" | "plot";
-
-type PlotPoint = { t: number; y: number };
-type PlotSeries = { path: string; color: string; points: PlotPoint[] };
+type PlotSeries = { path: string; color: string; points: Array<{ t: number; y: number }> };
 
 interface ViewerConfig {
   autoStart?: boolean;
-  preferredKind?: "image" | "pointcloud" | "plot" | "auto";
+  preferredKind?: Mode | "auto";
   topicName?: string;
   plotFields?: string[];
   auto_start?: boolean;
-  preferred_kind?: "image" | "pointcloud" | "plot" | "auto";
+  preferred_kind?: Mode | "auto";
   topic_name?: string;
   plot_fields?: string[];
 }
@@ -62,46 +52,47 @@ function normalizeViewerConfig(config?: ViewerConfig): ViewerConfig | undefined 
     topicName: config.topicName ?? config.topic_name,
     plotFields: config.plotFields ?? config.plot_fields,
   };
-  if (
-    normalized.autoStart === undefined &&
-    normalized.preferredKind === undefined &&
-    !normalized.topicName
-  ) {
+  if (normalized.autoStart === undefined && normalized.preferredKind === undefined && !normalized.topicName) {
     return undefined;
   }
   return normalized;
 }
 
-function configSignature(config?: ViewerConfig): string | null {
-  const normalized = normalizeViewerConfig(config);
-  if (!normalized) return null;
-  const plotFields = Array.isArray(normalized.plotFields)
-    ? normalized.plotFields.map((f) => String(f).trim()).filter((f) => f.length > 0)
-    : undefined;
-  const payload = {
-    autoStart: normalized.autoStart ?? null,
-    preferredKind: normalized.preferredKind ?? null,
-    topicName: normalized.topicName ?? null,
-    plotFields: plotFields ?? null,
-  };
-  return JSON.stringify(payload);
+function configSignature(cfg?: ViewerConfig): string | null {
+  if (!cfg) return null;
+  const plotFields = Array.isArray(cfg.plotFields)
+    ? cfg.plotFields.map((f) => String(f).trim()).filter(Boolean)
+    : null;
+  return JSON.stringify({
+    autoStart: cfg.autoStart ?? null,
+    preferredKind: cfg.preferredKind ?? null,
+    topicName: cfg.topicName ?? null,
+    plotFields,
+  });
 }
 
-// Utility functions
-function modeForTopicType(type: string): Mode | null {
-  if (type === "sensor_msgs/msg/Image" || type === "sensor_msgs/msg/CompressedImage") {
-    return "image";
-  }
-  if (type === "sensor_msgs/msg/PointCloud2") {
-    return "pointcloud";
-  }
+function modeForTopicType(type: string): Exclude<Mode, "plot"> | null {
+  if (type === "sensor_msgs/msg/Image" || type === "sensor_msgs/msg/CompressedImage") return "image";
+  if (type === "sensor_msgs/msg/PointCloud2") return "pointcloud";
   return null;
 }
 
 function isTopicCompatible(topic: Topic | null, mode: Mode): boolean {
   if (!topic) return false;
-  if (mode === "plot") return true;
-  return modeForTopicType(topic.type) === mode;
+  return mode === "plot" || modeForTopicType(topic.type) === mode;
+}
+
+function wantedStream(topic: Topic | undefined, view: Mode): Wanted | null {
+  if (!topic || !isTopicCompatible(topic, view)) return null;
+  const kind = view === "plot" ? "message" : view;
+  const params: Record<string, unknown> = { topic_name: topic.name, kind, qos_preset: "auto" };
+  if (kind === "image") params.jpeg_quality = 80;
+  if (kind === "message") params.target_fps = 20.0;
+  return { topic: topic.name, view, params };
+}
+
+async function callJson<T = Reply>(tool: string, args: Record<string, unknown> = {}): Promise<T> {
+  return JSON.parse(extractFirstText(await callTool(tool, args)) || "{}");
 }
 
 function b64ToArrayBuffer(b64: string): ArrayBuffer {
@@ -117,36 +108,14 @@ const PLOT_MAX_FIELDS = 220;
 const PLOT_MAX_ARRAY_ELEMS = 8;
 const PLOT_MAX_DEPTH = 6;
 const NUMERIC_TYPES = new Set([
-  "bool",
-  "boolean",
-  "byte",
-  "char",
-  "float32",
-  "float64",
-  "double",
-  "float",
-  "int8",
-  "uint8",
-  "int16",
-  "uint16",
-  "int32",
-  "uint32",
-  "int64",
-  "uint64",
+  "bool", "boolean", "byte", "char", "float32", "float64", "double", "float",
+  "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64",
 ]);
 const ARRAY_TYPE_RE = /^(.*)\[(?:<=)?\d*\]$/;
 const SEQ_TYPE_RE = /^sequence<(.+?)(?:,\s*\d+)?>$/;
 const COLOR_PALETTE = [
-  "#60a5fa",
-  "#34d399",
-  "#fbbf24",
-  "#f87171",
-  "#a78bfa",
-  "#22d3ee",
-  "#fb7185",
-  "#38bdf8",
-  "#f59e0b",
-  "#4ade80",
+  "#60a5fa", "#34d399", "#fbbf24", "#f87171", "#a78bfa",
+  "#22d3ee", "#fb7185", "#38bdf8", "#f59e0b", "#4ade80",
 ];
 const PATH_TOKEN_RE = /([^[.\]]+)|\[(\d+)\]/g;
 
@@ -156,31 +125,20 @@ function toNumber(value: unknown): number | null {
   return null;
 }
 
-function hashString(input: string): number {
-  let hash = 0;
-  for (let i = 0; i < input.length; i++) {
-    hash = (hash * 31 + input.charCodeAt(i)) | 0;
-  }
-  return Math.abs(hash);
-}
-
 function colorForPath(path: string): string {
-  return COLOR_PALETTE[hashString(path) % COLOR_PALETTE.length];
+  let hash = 0;
+  for (let i = 0; i < path.length; i++) hash = (hash * 31 + path.charCodeAt(i)) | 0;
+  return COLOR_PALETTE[Math.abs(hash) % COLOR_PALETTE.length];
 }
 
 function getValueByPath(source: unknown, path: string): unknown {
   if (!path) return undefined;
-  const tokens: Array<string | number> = [];
   PATH_TOKEN_RE.lastIndex = 0;
+  let cur: any = source;
   let match: RegExpExecArray | null;
   while ((match = PATH_TOKEN_RE.exec(path)) !== null) {
-    if (match[1]) tokens.push(match[1]);
-    if (match[2]) tokens.push(Number(match[2]));
-  }
-  let cur: any = source;
-  for (const token of tokens) {
     if (cur == null) return undefined;
-    cur = cur[token as keyof typeof cur];
+    cur = cur[match[1] ?? Number(match[2])];
   }
   return cur;
 }
@@ -201,60 +159,38 @@ function parseFieldType(typeStr: string): { base: string; isArray: boolean } {
   return { base: t, isArray };
 }
 
-function isNumericType(typeStr: string): boolean {
-  return NUMERIC_TYPES.has(typeStr);
-}
-
-function collectNumericPaths(
-  value: unknown,
-  prefix: string,
-  out: string[],
-  depth: number,
-): void {
-  if (out.length >= PLOT_MAX_FIELDS) return;
-  if (depth > PLOT_MAX_DEPTH) return;
-  const direct = toNumber(value);
-  if (direct !== null) {
+function collectNumericPaths(value: unknown, prefix: string, out: string[], depth: number): void {
+  if (out.length >= PLOT_MAX_FIELDS || depth > PLOT_MAX_DEPTH) return;
+  if (toNumber(value) !== null) {
     if (prefix) out.push(prefix);
     return;
   }
   if (Array.isArray(value)) {
     const limit = Math.min(value.length, PLOT_MAX_ARRAY_ELEMS);
-    for (let i = 0; i < limit; i++) {
-      if (out.length >= PLOT_MAX_FIELDS) break;
+    for (let i = 0; i < limit && out.length < PLOT_MAX_FIELDS; i++) {
       const next = value[i];
       const idxPath = prefix ? `${prefix}[${i}]` : `[${i}]`;
-      const numeric = toNumber(next);
-      if (numeric !== null) {
-        out.push(idxPath);
-        continue;
-      }
-      collectNumericPaths(next, idxPath, out, depth + 1);
+      if (toNumber(next) !== null) out.push(idxPath);
+      else collectNumericPaths(next, idxPath, out, depth + 1);
     }
     return;
   }
   if (value && typeof value === "object") {
     for (const [key, next] of Object.entries(value as Record<string, unknown>)) {
       if (out.length >= PLOT_MAX_FIELDS) break;
-      const nextPath = prefix ? `${prefix}.${key}` : key;
-      collectNumericPaths(next, nextPath, out, depth + 1);
+      collectNumericPaths(next, prefix ? `${prefix}.${key}` : key, out, depth + 1);
     }
   }
 }
 
 function normalizePlotValue(value: unknown, depth = 0): unknown {
   if (depth > 6) return value;
-  if (Array.isArray(value)) {
-    return value.map((item) => normalizePlotValue(item, depth + 1));
-  }
+  if (Array.isArray(value)) return value.map((item) => normalizePlotValue(item, depth + 1));
   if (value && typeof value === "object") {
-    const rec = value as Record<string, unknown>;
     const out: Record<string, unknown> = {};
-    for (const [key, val] of Object.entries(rec)) {
+    for (const [key, val] of Object.entries(value as Record<string, unknown>)) {
       const clean = key.startsWith("_") ? key.slice(1) : key;
-      if (!(clean in out)) {
-        out[clean] = normalizePlotValue(val, depth + 1);
-      }
+      if (!(clean in out)) out[clean] = normalizePlotValue(val, depth + 1);
     }
     return out;
   }
@@ -262,140 +198,8 @@ function normalizePlotValue(value: unknown, depth = 0): unknown {
 }
 
 function normalizePlotMessage(msg: unknown): unknown {
-  if (typeof msg === "number" && Number.isFinite(msg)) {
-    return { data: msg };
-  }
-  if (typeof msg === "boolean") {
-    return { data: msg ? 1 : 0 };
-  }
-  return normalizePlotValue(msg);
-}
-
-function summarizePlotMessage(msg: unknown): string {
-  if (msg === null) return "null";
-  if (msg === undefined) return "undefined";
-  if (typeof msg === "string") return `string:${msg.slice(0, 80)}`;
-  if (typeof msg === "number" || typeof msg === "boolean") return String(msg);
-  if (Array.isArray(msg)) return `array(len=${msg.length})`;
-  if (typeof msg === "object") {
-    const keys = Object.keys(msg as Record<string, unknown>).slice(0, 8);
-    return `object{${keys.join(",")}${keys.length >= 8 ? ",..." : ""}}`;
-  }
-  return typeof msg;
-}
-
-// drawPointCloud function removed - using 3D viewer instead
-
-// Components
-const ControlPanel = memo(function ControlPanel({
-  topics,
-  selectedTopic,
-  setSelectedTopic,
-  mode,
-  onModeChange,
-  running,
-  paused,
-  onRefresh,
-  onStart,
-  onStop,
-  onPause,
-  status,
-  isError,
-  panelCollapsed,
-  onToggleCollapsed,
-  extraControls,
-}: {
-  topics: Topic[];
-  selectedTopic: string;
-  setSelectedTopic: (t: string) => void;
-  mode: Mode;
-  onModeChange: (m: Mode) => void;
-  running: boolean;
-  paused: boolean;
-  onRefresh: () => void;
-  onStart: () => void;
-  onStop: () => void;
-  onPause: () => void;
-  status: string;
-  isError: boolean;
-  panelCollapsed: boolean;
-  onToggleCollapsed: () => void;
-  extraControls?: ComponentChildren;
-}) {
-  const filteredTopics =
-    mode === "plot" ? topics : topics.filter((t) => modeForTopicType(t.type) === mode);
-
-  return (
-    <section class={`panel control-panel ${panelCollapsed ? "panel-collapsed" : ""}`}>
-      <div class="panel-header">
-        <span class="panel-title">Controls</span>
-        <button
-          class="icon-btn"
-          onClick={onToggleCollapsed}
-          aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"}
-          title={panelCollapsed ? "Expand" : "Collapse"}
-        >
-          {panelCollapsed ? ">" : "<"}
-        </button>
-      </div>
-      <div class="panel-body">
-        <div class="row">
-          <div>
-            <label>View</label>
-            <select value={mode} onChange={(e) => onModeChange((e.target as HTMLSelectElement).value as Mode)}>
-              <option value="image">Image</option>
-              <option value="pointcloud">PointCloud</option>
-              <option value="plot">Plot</option>
-            </select>
-          </div>
-        </div>
-        <div class="row">
-          <div>
-            <label>Topic</label>
-            <select value={selectedTopic} onChange={(e) => setSelectedTopic((e.target as HTMLSelectElement).value)}>
-              {filteredTopics.length === 0 && <option value="">No matching topics found</option>}
-              {filteredTopics.map((t) => (
-                <option key={t.name} value={t.name}>
-                  {t.name} ({t.type})
-                </option>
-              ))}
-            </select>
-          </div>
-        </div>
-
-        <div class="row">
-          <button class="primary" onClick={onRefresh}>Refresh topics</button>
-          <button class="primary" onClick={onStart} disabled={running}>Start</button>
-        </div>
-        <div class="row">
-          <button class="danger" onClick={onStop} disabled={!running}>Stop</button>
-          <button onClick={onPause} disabled={!running}>{paused ? "Resume" : "Pause"}</button>
-        </div>
-
-        {extraControls}
-
-        <div class="hint">
-          {isError ? (
-            <span class="bad">Error</span>
-          ) : (
-            <span class="ok ok-wrap">
-              <span>OK</span>
-              <span class="status-dot" aria-hidden="true" />
-            </span>
-          )}
-        </div>
-        {isError && status && <div class="status">{status}</div>}
-      </div>
-    </section>
-  );
-});
-
-function ImageViewer({ src }: { src: string }) {
-  return (
-    <div id="imageView">
-      <img id="img" src={src} alt="stream" />
-    </div>
-  );
+  const n = toNumber(msg);
+  return n !== null ? { data: n } : normalizePlotValue(msg);
 }
 
 function PlotControls({
@@ -428,16 +232,13 @@ function PlotControls({
   const [picked, setPicked] = useState("");
   const [openSuggest, setOpenSuggest] = useState(false);
   const query = picked.trim().toLowerCase();
-  const suggestions = query
-    ? fields.filter((path) => path.toLowerCase().includes(query))
-    : fields;
-  const visibleSuggestions = suggestions.slice(0, 200);
+  const visibleSuggestions = (query ? fields.filter((p) => p.toLowerCase().includes(query)) : fields).slice(0, 200);
 
-  const addPicked = useCallback(() => {
+  const addPicked = () => {
     if (!picked) return;
     onAddField(picked);
     setPicked("");
-  }, [picked, onAddField]);
+  };
 
   return (
     <div class="plot-controls">
@@ -506,11 +307,7 @@ function PlotControls({
         {selected.length === 0 && <div class="muted">No fields selected yet.</div>}
         {selected.map((path) => (
           <label class="field-item" key={path}>
-            <input
-              type="checkbox"
-              checked={selected.includes(path)}
-              onChange={() => onToggleField(path)}
-            />
+            <input type="checkbox" checked onChange={() => onToggleField(path)} />
             <span class="field-name">{path}</span>
           </label>
         ))}
@@ -547,9 +344,7 @@ function PlotControls({
               value={timeWindowSec}
               onInput={(e) => {
                 const raw = Number((e.target as HTMLInputElement).value);
-                if (Number.isFinite(raw)) {
-                  onTimeWindowSecChange(Math.max(0, raw));
-                }
+                if (Number.isFinite(raw)) onTimeWindowSecChange(Math.max(0, raw));
               }}
             />
             <div class="muted">0 = no limit</div>
@@ -560,13 +355,7 @@ function PlotControls({
   );
 }
 
-function PlotViewer({
-  series,
-  paused,
-}: {
-  series: PlotSeries[];
-  paused: boolean;
-}) {
+function PlotViewer({ series, paused }: { series: PlotSeries[]; paused: boolean }) {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const wrapRef = useRef<HTMLDivElement | null>(null);
   const [size, setSize] = useState({ w: 300, h: 200 });
@@ -586,27 +375,22 @@ function PlotViewer({
 
   useEffect(() => {
     const canvas = canvasRef.current;
-    if (!canvas) return;
-    const ctx = canvas.getContext("2d");
-    if (!ctx) return;
+    const ctx = canvas?.getContext("2d");
+    if (!canvas || !ctx) return;
     const dpr = window.devicePixelRatio || 1;
     canvas.width = Math.max(1, Math.floor(size.w * dpr));
     canvas.height = Math.max(1, Math.floor(size.h * dpr));
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
     ctx.clearRect(0, 0, size.w, size.h);
-
     ctx.fillStyle = "#05070a";
     ctx.fillRect(0, 0, size.w, size.h);
 
-    const padding = { left: 48, right: 12, top: 12, bottom: 26 };
-    const plotW = Math.max(1, size.w - padding.left - padding.right);
-    const plotH = Math.max(1, size.h - padding.top - padding.bottom);
+    const font = "system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
+    const pad = { left: 48, right: 12, top: 12, bottom: 26 };
+    const plotW = Math.max(1, size.w - pad.left - pad.right);
+    const plotH = Math.max(1, size.h - pad.top - pad.bottom);
 
-    let xMin = Number.POSITIVE_INFINITY;
-    let xMax = Number.NEGATIVE_INFINITY;
-    let yMin = Number.POSITIVE_INFINITY;
-    let yMax = Number.NEGATIVE_INFINITY;
-
+    let xMin = Infinity, xMax = -Infinity, yMin = Infinity, yMax = -Infinity;
     for (const s of series) {
       for (const p of s.points) {
         if (p.t < xMin) xMin = p.t;
@@ -618,29 +402,28 @@ function PlotViewer({
 
     if (!Number.isFinite(xMin) || !Number.isFinite(yMin)) {
       ctx.fillStyle = "#94a3b8";
-      ctx.font = "12px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
-      ctx.fillText("No plot data yet.", padding.left, padding.top + 16);
+      ctx.font = `12px ${font}`;
+      ctx.fillText("No plot data yet.", pad.left, pad.top + 16);
       return;
     }
 
     if (xMax <= xMin) xMax = xMin + 1;
     if (yMax <= yMin) yMax = yMin + 1;
+    const sx = (t: number) => pad.left + ((t - xMin) / (xMax - xMin)) * plotW;
+    const sy = (y: number) => pad.top + (1 - (y - yMin) / (yMax - yMin)) * plotH;
 
     ctx.strokeStyle = "rgba(148,163,184,0.2)";
     ctx.lineWidth = 1;
     ctx.beginPath();
     for (let i = 0; i <= 4; i++) {
-      const y = padding.top + (plotH / 4) * i;
-      ctx.moveTo(padding.left, y);
-      ctx.lineTo(padding.left + plotW, y);
+      const y = pad.top + (plotH / 4) * i;
+      ctx.moveTo(pad.left, y);
+      ctx.lineTo(pad.left + plotW, y);
     }
-    ctx.stroke();
-
-    ctx.beginPath();
     for (let i = 0; i <= 5; i++) {
-      const x = padding.left + (plotW / 5) * i;
-      ctx.moveTo(x, padding.top);
-      ctx.lineTo(x, padding.top + plotH);
+      const x = pad.left + (plotW / 5) * i;
+      ctx.moveTo(x, pad.top);
+      ctx.lineTo(x, pad.top + plotH);
     }
     ctx.stroke();
 
@@ -649,38 +432,31 @@ function PlotViewer({
       ctx.lineWidth = 1.6;
       if (s.points.length >= 2) {
         ctx.beginPath();
-        s.points.forEach((p, idx) => {
-          const x = padding.left + ((p.t - xMin) / (xMax - xMin)) * plotW;
-          const y = padding.top + (1 - (p.y - yMin) / (yMax - yMin)) * plotH;
-          if (idx === 0) ctx.moveTo(x, y);
-          else ctx.lineTo(x, y);
-        });
+        s.points.forEach((p, idx) => (idx === 0 ? ctx.moveTo(sx(p.t), sy(p.y)) : ctx.lineTo(sx(p.t), sy(p.y))));
         ctx.stroke();
       }
       const last = s.points[s.points.length - 1];
       if (last) {
-        const x = padding.left + ((last.t - xMin) / (xMax - xMin)) * plotW;
-        const y = padding.top + (1 - (last.y - yMin) / (yMax - yMin)) * plotH;
         ctx.fillStyle = s.color;
         ctx.beginPath();
-        ctx.arc(x, y, 3, 0, Math.PI * 2);
+        ctx.arc(sx(last.t), sy(last.y), 3, 0, Math.PI * 2);
         ctx.fill();
       }
     }
 
     ctx.fillStyle = "#94a3b8";
-    ctx.font = "11px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
-    ctx.fillText(`${yMax.toFixed(3)}`, 8, padding.top + 10);
-    ctx.fillText(`${yMin.toFixed(3)}`, 8, padding.top + plotH);
-    ctx.fillText(`${xMin.toFixed(2)}s`, padding.left, size.h - 8);
-    ctx.fillText(`${xMax.toFixed(2)}s`, padding.left + plotW - 42, size.h - 8);
+    ctx.font = `11px ${font}`;
+    ctx.fillText(yMax.toFixed(3), 8, pad.top + 10);
+    ctx.fillText(yMin.toFixed(3), 8, pad.top + plotH);
+    ctx.fillText(`${xMin.toFixed(2)}s`, pad.left, size.h - 8);
+    ctx.fillText(`${xMax.toFixed(2)}s`, pad.left + plotW - 42, size.h - 8);
 
     if (paused) {
       ctx.fillStyle = "rgba(0,0,0,0.35)";
       ctx.fillRect(0, 0, size.w, size.h);
       ctx.fillStyle = "#e5e7eb";
-      ctx.font = "bold 14px system-ui, -apple-system, Segoe UI, Roboto, sans-serif";
-      ctx.fillText("Paused", padding.left, padding.top + 20);
+      ctx.font = `bold 14px ${font}`;
+      ctx.fillText("Paused", pad.left, pad.top + 20);
     }
   }, [series, paused, size]);
 
@@ -699,31 +475,22 @@ function PlotViewer({
   );
 }
 
-// PointCloudViewer component removed - using PointCloudViewer3D instead
-
 function App() {
-  // State
   const [mode, setMode] = useState<Mode>("image");
   const [topics, setTopics] = useState<Topic[]>([]);
   const [selectedTopic, setSelectedTopic] = useState("");
-  
-  const [running, setRunning] = useState(false);
-  const [paused, setPaused] = useState(false);
+  const [stream, setStream] = useState<StreamState>({ state: "stopped", wanted: null, paused: false });
   const [status, setStatus] = useState("");
   const [isError, setIsError] = useState(false);
   const [panelCollapsed, setPanelCollapsed] = useState(false);
-  const rawViewerConfig = (globalThis as { __ROS2_VIEWER_CONFIG__?: ViewerConfig }).__ROS2_VIEWER_CONFIG__;
-  const embeddedConfig = normalizeViewerConfig(rawViewerConfig);
-  const [remoteConfig, setRemoteConfig] = useState<ViewerConfig | undefined>(undefined);
-  const viewerConfig = remoteConfig ?? embeddedConfig;
+  const [viewerConfig, setViewerConfig] = useState<ViewerConfig | undefined>(() =>
+    normalizeViewerConfig((globalThis as { __ROS2_VIEWER_CONFIG__?: ViewerConfig }).__ROS2_VIEWER_CONFIG__)
+  );
   const autoStartRef = useRef(false);
   const autoCollapseRef = useRef(false);
   const userSelectedRef = useRef(false);
-  const restartInFlightRef = useRef(false);
-  const currentStreamTopicRef = useRef<string>("");
-  const configFetchRef = useRef(false);
-  const lastConfigSigRef = useRef<string | null>(configSignature(embeddedConfig));
-  
+  const lastConfigSigRef = useRef<string | null>(configSignature(viewerConfig));
+
   const [imageSrc, setImageSrc] = useState("");
   const [pointCloudData, setPointCloudData] = useState<PointCloudData | null>(null);
   const [plotFields, setPlotFields] = useState<string[]>([]);
@@ -733,54 +500,28 @@ function App() {
   const [plotSeries, setPlotSeries] = useState<PlotSeries[]>([]);
   const plotSeriesRef = useRef<PlotSeries[]>([]);
   const plotBaseTimeRef = useRef<number | null>(null);
-  const plotTopicRef = useRef<string>("");
+  const plotTopicRef = useRef("");
   const [plotSchemaLoading, setPlotSchemaLoading] = useState(false);
   const [plotSchemaError, setPlotSchemaError] = useState<string | null>(null);
   const schemaCacheRef = useRef<Map<string, string[]>>(new Map());
   const schemaRequestRef = useRef(0);
   const userSelectedFieldsRef = useRef(false);
-  const plotHasConfigRef = useRef(false);
   const userModeRef = useRef(false);
-  const [debugLines, setDebugLines] = useState<string[]>([]);
-  const streamModeRef = useRef<Mode | null>(null);
-  const plotLogStateRef = useRef<{ lastMs: number; count: number }>({ lastMs: 0, count: 0 });
-  const plotConfigTopicRef = useRef<string | null>(null);
-  const [plotMaxPoints, setPlotMaxPoints] = useState<number>(PLOT_MAX_POINTS);
-  const [plotWindowSec, setPlotWindowSec] = useState<number>(0);
-  const plotMaxPointsRef = useRef<number>(PLOT_MAX_POINTS);
-  const plotWindowSecRef = useRef<number>(0);
+  const [plotMaxPoints, setPlotMaxPoints] = useState(PLOT_MAX_POINTS);
+  const [plotWindowSec, setPlotWindowSec] = useState(0);
+  const plotMaxPointsRef = useRef(PLOT_MAX_POINTS);
+  const plotWindowSecRef = useRef(0);
 
-  // Refs for streaming
-  const sessionIdRef = useRef<string | null>(null);
-  const seqRef = useRef(0);
-  const pollingRef = useRef(false);
-  const modeRef = useRef<Mode>(mode);
+  useEffect(() => { selectedPathsRef.current = selectedPaths; }, [selectedPaths]);
+  useEffect(() => { plotSeriesRef.current = plotSeries; }, [plotSeries]);
+  useEffect(() => { plotMaxPointsRef.current = plotMaxPoints; }, [plotMaxPoints]);
+  useEffect(() => { plotWindowSecRef.current = plotWindowSec; }, [plotWindowSec]);
 
-  // Keep modeRef in sync
   useEffect(() => {
-    modeRef.current = mode;
-  }, [mode]);
-  useEffect(() => {
-    selectedPathsRef.current = selectedPaths;
-  }, [selectedPaths]);
-  useEffect(() => {
-    plotSeriesRef.current = plotSeries;
-  }, [plotSeries]);
-  useEffect(() => {
-    plotMaxPointsRef.current = plotMaxPoints;
-  }, [plotMaxPoints]);
-  useEffect(() => {
-    plotWindowSecRef.current = plotWindowSec;
-  }, [plotWindowSec]);
-  useEffect(() => {
-    if (modeRef.current === "plot") return;
-    if (userModeRef.current) return;
-    if (!selectedTopic) return;
+    if (mode === "plot" || userModeRef.current || !selectedTopic) return;
     const selected = topics.find((t) => t.name === selectedTopic);
     const nextMode = selected ? modeForTopicType(selected.type) : null;
-    if (nextMode && nextMode !== modeRef.current) {
-      setMode(nextMode);
-    }
+    if (nextMode && nextMode !== mode) setMode(nextMode);
   }, [selectedTopic, topics]);
 
   const updateStatus = useCallback((msg: unknown, error = false) => {
@@ -789,70 +530,30 @@ function App() {
       setStatus("");
       return;
     }
-    let text = "Error";
-    if (msg instanceof Error) {
-      text = msg.message;
-    } else if (msg && typeof msg === "object") {
-      const rec = msg as Record<string, unknown>;
-      if (typeof rec.error === "string") {
-        text = rec.error;
-      } else if (typeof rec.message === "string") {
-        text = rec.message;
-      }
-    } else if (typeof msg === "string") {
-      text = msg;
-    }
+    const rec = msg && typeof msg === "object" ? (msg as Record<string, unknown>) : null;
+    const text =
+      msg instanceof Error ? msg.message :
+      typeof rec?.error === "string" ? rec.error :
+      typeof rec?.message === "string" ? rec.message :
+      typeof msg === "string" ? msg : "Error";
     setStatus(text);
     setIsError(true);
   }, []);
 
-  const logLine = useCallback((msg: string) => {
-    const stamp = new Date().toLocaleTimeString();
-    setDebugLines((prev) => {
-      const next = [...prev, `[${stamp}] ${msg}`];
-      return next.length > 200 ? next.slice(next.length - 200) : next;
-    });
-  }, []);
-
-  const applyRemoteConfig = useCallback((cfg?: ViewerConfig) => {
-    const sig = configSignature(cfg);
-    if (!sig) return;
-    if (sig === lastConfigSigRef.current) return;
-    const normalized = normalizeViewerConfig(cfg);
-    if (!normalized) return;
-    lastConfigSigRef.current = sig;
-    setRemoteConfig(normalized);
-    userModeRef.current = false;
-    userSelectedRef.current = false;
-    autoStartRef.current = false;
-    autoCollapseRef.current = false;
-    userSelectedFieldsRef.current = false;
-    plotHasConfigRef.current = false;
-    plotConfigTopicRef.current = null;
-    plotTopicRef.current = "";
-  }, []);
-
   const fetchViewerConfig = useCallback(async () => {
     try {
-      const res = await callTool("ros2_viewer_config", {});
-      const txt = extractFirstText(res);
-      const parsed = txt ? JSON.parse(txt) : {};
-      const cfg = normalizeViewerConfig(parsed);
-      if (cfg) {
-        applyRemoteConfig(cfg);
-      }
-    } catch {
-      // Ignore missing tool / fetch errors; UI will fall back to defaults.
-    }
-  }, [applyRemoteConfig]);
-
-  const clearStreamState = useCallback(() => {
-    sessionIdRef.current = null;
-    seqRef.current = 0;
-    setRunning(false);
-    setPaused(false);
-    currentStreamTopicRef.current = "";
-    streamModeRef.current = null;
+      const cfg = normalizeViewerConfig(await callJson<ViewerConfig>("ros2_viewer_config"));
+      const sig = configSignature(cfg);
+      if (!cfg || !sig || sig === lastConfigSigRef.current) return;
+      lastConfigSigRef.current = sig;
+      setViewerConfig(cfg);
+      userModeRef.current = false;
+      userSelectedRef.current = false;
+      autoStartRef.current = false;
+      autoCollapseRef.current = false;
+      userSelectedFieldsRef.current = false;
+      plotTopicRef.current = "";
+    } catch {}
   }, []);
 
   const resetPlotState = useCallback(() => {
@@ -863,12 +564,9 @@ function App() {
     plotBaseTimeRef.current = null;
     setPlotSchemaError(null);
     userSelectedFieldsRef.current = false;
-    plotHasConfigRef.current = false;
-    plotConfigTopicRef.current = null;
   }, []);
 
   const mergePlotFields = useCallback((paths: string[]) => {
-    if (!paths.length) return;
     let changed = false;
     for (const path of paths) {
       if (!plotFieldSetRef.current.has(path)) {
@@ -876,90 +574,51 @@ function App() {
         changed = true;
       }
     }
-    if (changed) {
-      const next = Array.from(plotFieldSetRef.current);
-      next.sort();
-      setPlotFields(next);
-      if (
-        !userSelectedFieldsRef.current &&
-        !plotHasConfigRef.current &&
-        selectedPathsRef.current.length === 0 &&
-        next.length > 0
-      ) {
-        setSelectedPaths([next[0]]);
-        logLine(`Auto-selected field: ${next[0]}`);
-      }
+    if (!changed) return;
+    const next = Array.from(plotFieldSetRef.current).sort();
+    setPlotFields(next);
+    if (!userSelectedFieldsRef.current && selectedPathsRef.current.length === 0 && next.length > 0) {
+      setSelectedPaths([next[0]]);
     }
-  }, [logLine]);
-
-  const handleModeChange = useCallback((next: Mode) => {
-    userModeRef.current = true;
-    setMode(next);
   }, []);
 
-  const togglePlotField = useCallback((path: string) => {
+  const togglePlotField = (path: string) => {
     userSelectedFieldsRef.current = true;
-    setSelectedPaths((prev) =>
-      prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]
-    );
-  }, []);
+    setSelectedPaths((prev) => (prev.includes(path) ? prev.filter((p) => p !== path) : [...prev, path]));
+  };
 
-  const addPlotField = useCallback((path: string) => {
+  const addPlotField = (path: string) => {
     const clean = path.trim();
     if (!clean) return;
     userSelectedFieldsRef.current = true;
-    if (!plotFieldSetRef.current.has(clean)) {
-      plotFieldSetRef.current.add(clean);
-      const next = Array.from(plotFieldSetRef.current);
-      next.sort();
-      setPlotFields(next);
-    }
+    mergePlotFields([clean]);
     setSelectedPaths((prev) => (prev.includes(clean) ? prev : [...prev, clean]));
-  }, []);
+  };
 
-  const clearPlot = useCallback(() => {
+  const clearPlot = () => {
     setPlotSeries((prev) => prev.map((s) => ({ ...s, points: [] })));
     plotBaseTimeRef.current = null;
-  }, []);
-
-  const updatePlotFields = useCallback((msg: unknown) => {
-    const streamTopic = currentStreamTopicRef.current;
-    if (streamTopic && streamTopic !== selectedTopic) {
-      return;
-    }
-    const paths: string[] = [];
-    collectNumericPaths(msg, "", paths, 0);
-    mergePlotFields(paths);
-  }, [mergePlotFields, selectedTopic]);
+  };
 
   const appendPlotPoints = useCallback((msg: unknown, stamp?: { sec: number; nanosec: number }) => {
     const selected = selectedPathsRef.current;
     if (!selected.length) return;
-    const base = plotBaseTimeRef.current;
     const tAbs = stamp ? stamp.sec + stamp.nanosec * 1e-9 : performance.now() / 1000;
-    if (base === null) {
-      plotBaseTimeRef.current = tAbs;
-    }
-    const t = tAbs - (plotBaseTimeRef.current ?? tAbs);
-    const nextSeries = plotSeriesRef.current.map((s) => ({
-      ...s,
-      points: s.points.slice(),
-    }));
+    if (plotBaseTimeRef.current === null) plotBaseTimeRef.current = tAbs;
+    const t = tAbs - plotBaseTimeRef.current;
+    const maxPoints = Math.max(0, Math.min(PLOT_MAX_POINTS_HARD, plotMaxPointsRef.current || 0));
+    const limit = maxPoints > 0 ? maxPoints : PLOT_MAX_POINTS_HARD;
+    const windowSec = plotWindowSecRef.current || 0;
+
+    const nextSeries = plotSeriesRef.current.map((s) => ({ ...s, points: s.points.slice() }));
     const map = new Map(nextSeries.map((s) => [s.path, s]));
     for (const path of selected) {
-      const raw = getValueByPath(msg, path);
-      const val = toNumber(raw);
+      const val = toNumber(getValueByPath(msg, path));
       if (val === null) continue;
       const series = map.get(path);
       if (!series) continue;
       series.points.push({ t, y: val });
-      const maxPoints = Math.max(0, Math.min(PLOT_MAX_POINTS_HARD, plotMaxPointsRef.current || 0));
-      if (maxPoints > 0 && series.points.length > maxPoints) {
-        series.points.splice(0, series.points.length - maxPoints);
-      } else if (series.points.length > PLOT_MAX_POINTS_HARD) {
-        series.points.splice(0, series.points.length - PLOT_MAX_POINTS_HARD);
-      }
-      const windowSec = plotWindowSecRef.current || 0;
+      if (series.points.length > limit) series.points.splice(0, series.points.length - limit);
       if (windowSec > 0) {
         const cutoff = t - windowSec;
         let drop = 0;
@@ -977,79 +636,45 @@ function App() {
       mergePlotFields(schemaCacheRef.current.get(topicName) || []);
       setPlotSchemaLoading(false);
       setPlotSchemaError(null);
-      logLine(`Schema cache hit for ${topicName}`);
       return;
     }
     const reqId = ++schemaRequestRef.current;
     setPlotSchemaLoading(true);
     setPlotSchemaError(null);
-    logLine(`Loading schema for ${topicName} (${messageType})`);
     const collected: string[] = [];
     const seenTypes = new Set<string>();
 
-    const fetchFields = async (typeStr: string): Promise<Record<string, string> | null> => {
-      if (!typeStr || seenTypes.has(typeStr)) return null;
-      seenTypes.add(typeStr);
-      try {
-        const res = await callTool("ros2_get_message_fields", { message_type: typeStr });
-        const txt = extractFirstText(res);
-        const obj = JSON.parse(txt || "{}");
-        if (!obj || typeof obj !== "object" || obj.error) {
-          if (obj?.error) {
-            logLine(`Schema error for ${typeStr}: ${obj.error}`);
-          }
-          return null;
-        }
-        return obj as Record<string, string>;
-      } catch {
-        logLine(`Schema fetch failed for ${typeStr}`);
-        return null;
-      }
-    };
-
     const walk = async (typeStr: string, prefix: string, depth: number) => {
-      if (collected.length >= PLOT_MAX_FIELDS) return;
-      if (depth > PLOT_MAX_DEPTH) return;
-      const fields = await fetchFields(typeStr);
+      if (collected.length >= PLOT_MAX_FIELDS || depth > PLOT_MAX_DEPTH || !typeStr || seenTypes.has(typeStr)) return;
+      seenTypes.add(typeStr);
+      let fields: Record<string, string> | null = null;
+      try {
+        const obj = await callJson<Record<string, unknown>>("ros2_get_message_fields", { message_type: typeStr });
+        if (obj && typeof obj === "object" && !obj.error) fields = obj as Record<string, string>;
+      } catch {}
       if (!fields) return;
       for (const [name, rawType] of Object.entries(fields)) {
         if (collected.length >= PLOT_MAX_FIELDS) break;
         const { base, isArray } = parseFieldType(rawType);
-        const pathBase = prefix ? `${prefix}.${name}` : name;
-        if (isNumericType(base)) {
-          collected.push(isArray ? `${pathBase}[0]` : pathBase);
-        } else if (base.includes("/")) {
-          const nestedPrefix = isArray ? `${pathBase}[0]` : pathBase;
-          await walk(base, nestedPrefix, depth + 1);
-        }
+        const path = `${prefix ? `${prefix}.${name}` : name}${isArray ? "[0]" : ""}`;
+        if (NUMERIC_TYPES.has(base)) collected.push(path);
+        else if (base.includes("/")) await walk(base, path, depth + 1);
       }
     };
 
     await walk(messageType, "", 0);
-    if (reqId !== schemaRequestRef.current) {
-      return;
-    }
-    if (plotTopicRef.current && plotTopicRef.current !== topicName) {
-      return;
-    }
-    const unique = Array.from(new Set(collected));
-    unique.sort();
+    if (reqId !== schemaRequestRef.current || (plotTopicRef.current && plotTopicRef.current !== topicName)) return;
+    const unique = Array.from(new Set(collected)).sort();
     schemaCacheRef.current.set(topicName, unique);
     mergePlotFields(unique);
     setPlotSchemaLoading(false);
-    if (unique.length === 0) {
-      setPlotSchemaError("No numeric fields found in schema.");
-    }
-    logLine(`Schema fields for ${topicName}: ${unique.length}`);
-  }, [mergePlotFields, logLine]);
+    if (unique.length === 0) setPlotSchemaError("No numeric fields found in schema.");
+  }, [mergePlotFields]);
 
   useEffect(() => {
     setPlotSeries((prev) => {
       const prevMap = new Map(prev.map((s) => [s.path, s]));
-      const next = selectedPaths.map((path) => {
-        const existing = prevMap.get(path);
-        return existing ?? { path, color: colorForPath(path), points: [] };
-      });
+      const next = selectedPaths.map((path) => prevMap.get(path) ?? { path, color: colorForPath(path), points: [] });
       plotSeriesRef.current = next;
       return next;
     });
@@ -1057,10 +682,7 @@ function App() {
 
   const refreshTopics = useCallback(async () => {
     try {
-      logLine("Refreshing topics...");
-      const res = await callTool("ros2_topic_list", {});
-      const txt = extractFirstText(res);
-      const arr = JSON.parse(txt || "[]");
+      const arr = await callJson<unknown>("ros2_topic_list");
       const parsed: Topic[] = Array.isArray(arr)
         ? arr.map((x: Record<string, unknown>) => ({
             name: (x.topic_name || x.name || "") as string,
@@ -1069,258 +691,93 @@ function App() {
         : [];
       setTopics(parsed);
       updateStatus("", false);
-      logLine(`Topics loaded: ${parsed.length}`);
     } catch (e) {
       updateStatus(e, true);
-      logLine("Failed to load topics.");
     }
-  }, [updateStatus, logLine]);
+  }, [updateStatus]);
 
-  const pollOnce = useCallback(async () => {
-    if (!pollingRef.current || !sessionIdRef.current) return;
-    
-    try {
-      const res = await callTool("ros2_stream_next", {
-        session_id: sessionIdRef.current,
-        after_seq: seqRef.current,
-      });
-      const txt = extractFirstText(res);
-      const obj: StreamResponse = JSON.parse(txt || "{}");
-      
-      if (obj.error) {
-        updateStatus(obj, true);
-        pollingRef.current = false;
-        logLine(`Stream error: ${obj.error}`);
-        if (sessionIdRef.current) {
-          try {
-            await callTool("ros2_stream_stop", { session_id: sessionIdRef.current });
-          } catch {
-            // Ignore stop errors; we'll still reset local state.
-          }
-        }
-        clearStreamState();
-        return;
+  const showFrame = useCallback((reply: Reply, { view }: Wanted) => {
+    const frame = reply as StreamFrame;
+    if (view === "image") {
+      if (frame.data && frame.mimeType) setImageSrc(`data:${frame.mimeType};base64,${frame.data}`);
+    } else if (view === "pointcloud") {
+      if (frame.positionsF32B64) {
+        const positions = new Float32Array(b64ToArrayBuffer(frame.positionsF32B64));
+        const colors = frame.colorsF32B64 ? new Float32Array(b64ToArrayBuffer(frame.colorsF32B64)) : undefined;
+        setPointCloudData({
+          positions,
+          colors,
+          pointCount: frame.pointCount || positions.length / 3,
+          frame_id: frame.frame_id,
+        });
       }
-      
-      if (!obj.available) {
-        return;
-      }
-      
-      seqRef.current = obj.seq || seqRef.current;
-
-      if (modeRef.current === "image") {
-        if (obj.data && obj.mimeType) {
-          setImageSrc(`data:${obj.mimeType};base64,${obj.data}`);
-        }
-      } else if (modeRef.current === "pointcloud") {
-        if (obj.positionsF32B64) {
-          const posBuf = b64ToArrayBuffer(obj.positionsF32B64);
-          const positions = new Float32Array(posBuf);
-          let colors: Float32Array | undefined;
-          if (obj.colorsF32B64) {
-            const colorBuf = b64ToArrayBuffer(obj.colorsF32B64);
-            colors = new Float32Array(colorBuf);
-          }
-          setPointCloudData({
-            positions,
-            colors,
-            pointCount: obj.pointCount || positions.length / 3,
-            frame_id: obj.frame_id,
-          });
-        }
-      } else {
-        if (obj.message !== undefined) {
-          const normalized = normalizePlotMessage(obj.message);
-          updatePlotFields(normalized);
-          appendPlotPoints(normalized, obj.stamp);
-          const selected = selectedPathsRef.current;
-          if (selected.length > 0) {
-            const now = performance.now();
-            const lastState = plotLogStateRef.current;
-            if (lastState.count < 5 || now - lastState.lastMs > 1000) {
-              const samples = selected.slice(0, 4).map((path) => {
-                const raw = getValueByPath(normalized, path);
-                const num = toNumber(raw);
-                if (num !== null) {
-                  return `${path}=${num.toFixed(4)}`;
-                }
-                if (raw === null || raw === undefined) {
-                  return `${path}=null`;
-                }
-                return `${path}=${String(raw)}`;
-              });
-              logLine(`Plot sample: ${samples.join(", ")}`);
-              const anyNonNull = samples.some((s) => !s.endsWith("=null"));
-              if (!anyNonNull) {
-                logLine(`Plot raw: ${summarizePlotMessage(obj.message)}`);
-              }
-              plotLogStateRef.current = { lastMs: now, count: lastState.count + 1 };
-            }
-          }
-        }
-      }
-    } catch (e) {
-      updateStatus(e, true);
-      logLine("Polling failed.");
+    } else if (frame.message !== undefined) {
+      const normalized = normalizePlotMessage(frame.message);
+      const paths: string[] = [];
+      collectNumericPaths(normalized, "", paths, 0);
+      mergePlotFields(paths);
+      appendPlotPoints(normalized, frame.stamp);
     }
-  }, [updateStatus, clearStreamState, logLine]);
+  }, [mergePlotFields, appendPlotPoints]);
 
-  const startPolling = useCallback(() => {
-    if (!sessionIdRef.current) return;
-    if (pollingRef.current) return;
-    pollingRef.current = true;
-    const pollLoop = async () => {
-      if (!pollingRef.current) return;
-      await pollOnce();
-      if (pollingRef.current) {
-        requestAnimationFrame(pollLoop);
+  // Created once; callbacks must only use refs and state setters.
+  const [session] = useState(() =>
+    createStreamSession({
+      call: callJson,
+      nextFrame: (poll) => requestAnimationFrame(poll),
+      onState: (next) => {
+        setStream(next);
+        if (next.wanted && next.state === "streaming" && autoCollapseRef.current) setPanelCollapsed(true);
+        // Clear so a failed/stopped auto-start does not collapse a later manual start.
+        if (!next.wanted || next.state === "streaming") autoCollapseRef.current = false;
+      },
+      onFrame: showFrame,
+      onError: (error) => updateStatus(error, error !== null),
+    })
+  );
+
+  const startStream = useCallback(() => {
+    const topic = topics.find((t) => t.name === selectedTopic);
+    if (!topic) {
+      updateStatus("Pick a topic first.", true);
+      return false;
+    }
+    let view = mode;
+    if (view !== "plot") {
+      const inferred = modeForTopicType(topic.type);
+      if (!inferred) {
+        updateStatus("Unsupported topic type for the current view.", true);
+        return false;
       }
+      if (inferred !== view) {
+        if (userModeRef.current) {
+          updateStatus("Selected topic does not match the chosen view mode.", true);
+          return false;
+        }
+        view = inferred;
+        setMode(inferred);
+      }
+    }
+    return session.want(wantedStream(topic, view));
+  }, [topics, selectedTopic, mode, session, updateStatus]);
+
+  useEffect(() => {
+    const leave = () => session.leave();
+    // bfcache restore comes back stopped and may start again.
+    const comeBack = () => session.comeBack();
+    window.addEventListener("pagehide", leave);
+    window.addEventListener("pageshow", comeBack);
+    return () => {
+      window.removeEventListener("pagehide", leave);
+      window.removeEventListener("pageshow", comeBack);
+      leave();
     };
-    pollLoop();
-  }, [pollOnce]);
+  }, [session]);
 
-  const startStreamInternal = useCallback(async (topicName: string) => {
-    if (!topicName) {
-      updateStatus("Pick a topic first.", true);
-      return;
-    }
-
-    const shouldAutoCollapse = autoCollapseRef.current;
-    autoCollapseRef.current = false;
-
-    try {
-      logLine(`Starting stream for ${topicName} (${modeRef.current})`);
-      const selected = topics.find((t) => t.name === topicName);
-      const inferredMode = selected ? modeForTopicType(selected.type) : null;
-      let streamKind: "image" | "pointcloud" | "message";
-
-      if (modeRef.current === "plot") {
-        streamKind = "message";
-        if (plotTopicRef.current !== topicName) {
-          plotTopicRef.current = topicName;
-        }
-      } else {
-        if (!inferredMode) {
-          updateStatus("Unsupported topic type for the current view.", true);
-          return;
-        }
-        if (inferredMode !== modeRef.current) {
-          if (userModeRef.current) {
-            updateStatus("Selected topic does not match the chosen view mode.", true);
-            return;
-          }
-          modeRef.current = inferredMode;
-          setMode(inferredMode);
-        }
-        streamKind = inferredMode;
-      }
-
-      const params: Record<string, unknown> = {
-        topic_name: topicName,
-        kind: streamKind,
-        qos_preset: "auto",
-      };
-
-      if (streamKind === "image") {
-        params.jpeg_quality = 80;
-      } else if (streamKind === "message") {
-        params.target_fps = 20.0;
-      }
-
-      const res = await callTool("ros2_stream_start", params);
-      const txt = extractFirstText(res);
-      const obj: StreamResponse = JSON.parse(txt || "{}");
-      
-      if (obj.error) {
-        updateStatus(obj, true);
-        logLine(`Stream start error: ${obj.error}`);
-        return;
-      }
-
-      sessionIdRef.current = obj.session_id || null;
-      seqRef.current = 0;
-      setRunning(true);
-      setPaused(false);
-      currentStreamTopicRef.current = topicName;
-      streamModeRef.current = modeRef.current;
-      updateStatus("Streaming.");
-      logLine(`Streaming session: ${sessionIdRef.current ?? "unknown"}`);
-      if (shouldAutoCollapse) {
-        setPanelCollapsed(true);
-      }
-      startPolling();
-    } catch (e) {
-      updateStatus(e, true);
-      logLine("Stream start failed.");
-    }
-  }, [topics, updateStatus, startPolling, logLine]);
-
-  const startStream = useCallback(async () => {
-    if (running) return;
-    if (!selectedTopic) {
-      updateStatus("Pick a topic first.", true);
-      return;
-    }
-    await startStreamInternal(selectedTopic);
-  }, [running, selectedTopic, startStreamInternal, updateStatus]);
-
-  const stopStreamInternal = useCallback(async () => {
-    if (!sessionIdRef.current) return;
-    
-    try {
-      pollingRef.current = false;
-      const res = await callTool("ros2_stream_stop", { session_id: sessionIdRef.current });
-      const txt = extractFirstText(res);
-      const obj = JSON.parse(txt || "{}");
-      
-      clearStreamState();
-      updateStatus("Stopped.");
-      if (obj?.error) {
-        logLine(`Stop error: ${obj.error}`);
-      } else {
-        logLine("Stream stopped.");
-      }
-    } catch (e) {
-      updateStatus(e, true);
-      logLine("Stop failed.");
-    }
-  }, [updateStatus, clearStreamState, logLine]);
-
-  const stopStream = useCallback(async () => {
-    if (!running || !sessionIdRef.current) return;
-    await stopStreamInternal();
-  }, [running, stopStreamInternal]);
-
-  const togglePause = useCallback(() => {
-    if (!running) return;
-    setPaused((p) => {
-      const next = !p;
-      if (next) {
-        pollingRef.current = false;
-      } else {
-        startPolling();
-      }
-      return next;
-    });
-  }, [running, startPolling]);
-
-  // Initial topic refresh
   useEffect(() => {
     refreshTopics();
   }, []);
 
-  // Fetch config from the server if it wasn't embedded (covers cached UI)
-  useEffect(() => {
-    if (viewerConfig) return;
-    if (configFetchRef.current) return;
-    configFetchRef.current = true;
-    const run = async () => {
-      await fetchViewerConfig();
-    };
-    run();
-  }, [viewerConfig, fetchViewerConfig]);
-
-  // Poll for updated config (allows reusing the same UI with new MCP commands)
   useEffect(() => {
     let active = true;
     let timer: number | undefined;
@@ -1337,183 +794,77 @@ function App() {
   }, [fetchViewerConfig]);
 
   useEffect(() => {
-    if (!viewerConfig?.preferredKind) return;
-    if (viewerConfig.preferredKind === "auto") return;
-    if (userModeRef.current) return;
-    if (viewerConfig.preferredKind === "plot") {
-      setMode("plot");
-      return;
-    }
-    if (viewerConfig.preferredKind === "image" || viewerConfig.preferredKind === "pointcloud") {
-      setMode(viewerConfig.preferredKind);
+    const kind = viewerConfig?.preferredKind;
+    if (!userModeRef.current && (kind === "image" || kind === "pointcloud" || kind === "plot")) {
+      setMode(kind);
     }
   }, [viewerConfig]);
 
-  const handleUserSelectTopic = useCallback((topic: string) => {
-    userSelectedRef.current = true;
-    setSelectedTopic(topic);
-  }, []);
-
-  // Keep selection on supported topics (prefer configured topic/type when empty)
-  useEffect(() => {
+  const pickTopic = () => {
     const selected = selectedTopic ? topics.find((t) => t.name === selectedTopic) : null;
-    const selectedValid = isTopicCompatible(selected, mode);
-    if (!selectedValid) {
-      userSelectedRef.current = false;
-    }
+    const selectedValid = isTopicCompatible(selected ?? null, mode);
+    if (!selectedValid) userSelectedRef.current = false;
     if (!userSelectedRef.current && viewerConfig?.topicName) {
-      const desired = topics.find((t) => t.name === viewerConfig.topicName)?.name;
-      if (desired && desired !== selectedTopic) {
-        setSelectedTopic(desired);
-        return;
-      }
+      const desired = topics.find((t) => t.name === viewerConfig.topicName);
+      // Only pick configured topic if this view accepts it or will follow its type; avoids layout-effect loop.
+      const type = desired ? modeForTopicType(desired.type) : null;
+      const kind = viewerConfig.preferredKind ?? "auto";
+      const follows = !userModeRef.current && type !== null && (kind === "auto" || kind === type);
+      if (desired && (follows || isTopicCompatible(desired, mode))) return desired.name;
     }
-    if (selectedValid) {
-      return;
-    }
-    let preferred: string | undefined;
+    if (selectedValid) return selectedTopic;
+    const configured = viewerConfig?.preferredKind;
+    const kind = !userModeRef.current || configured === mode ? configured : undefined;
+    let preferred =
+      kind === "image" || kind === "pointcloud"
+        ? topics.find((t) => modeForTopicType(t.type) === kind)?.name
+        : kind === "plot"
+          ? topics.find((t) => modeForTopicType(t.type) === null)?.name ?? topics[0]?.name
+          : undefined;
     if (!preferred) {
-      const kind = viewerConfig?.preferredKind;
-      if (kind === "image") {
-        preferred = topics.find((t) => modeForTopicType(t.type) === "image")?.name;
-      } else if (kind === "pointcloud") {
-        preferred = topics.find((t) => modeForTopicType(t.type) === "pointcloud")?.name;
-      } else if (kind === "plot") {
-        preferred = topics.find((t) => modeForTopicType(t.type) === null)?.name ?? topics[0]?.name;
-      }
+      preferred = mode === "plot" ? topics[0]?.name : topics.find((t) => modeForTopicType(t.type) === mode)?.name;
     }
-    if (!preferred) {
-      if (mode === "plot") {
-        preferred = topics[0]?.name;
-      } else {
-        preferred = topics.find((t) => modeForTopicType(t.type) === mode)?.name;
-      }
-    }
-    setSelectedTopic(preferred || "");
+    return preferred || "";
+  };
+
+  // Layout effect: update wanted stream before the next server reply runs.
+  useLayoutEffect(() => {
+    const next = pickTopic();
+    if (next !== selectedTopic) setSelectedTopic(next);
+    if (!session.wanted) return;
+    const wanted = wantedStream(topics.find((t) => t.name === next), mode);
+    if (wanted) session.want(wanted);
+    // Keep stream across transient empty topic lists; only stop on view switch.
+    else if (session.wanted.view !== mode && !topics.some((t) => isTopicCompatible(t, mode))) session.want(null);
   }, [topics, selectedTopic, viewerConfig, mode]);
 
   useEffect(() => {
-    if (mode !== "plot") return;
-    if (!selectedTopic) return;
-    if (plotTopicRef.current === selectedTopic) return;
+    if (mode !== "plot" || !selectedTopic || plotTopicRef.current === selectedTopic) return;
     plotTopicRef.current = selectedTopic;
     resetPlotState();
     const topic = topics.find((t) => t.name === selectedTopic);
-    if (topic?.type) {
-      loadSchemaFieldsForTopic(selectedTopic, topic.type);
-    } else {
-      logLine("Plot: selected topic has no type info.");
-    }
+    if (topic?.type) loadSchemaFieldsForTopic(selectedTopic, topic.type);
     const cfgFields = viewerConfig?.plotFields;
-    if (cfgFields && cfgFields.length > 0 && plotConfigTopicRef.current !== selectedTopic) {
-      const cleaned = Array.from(
-        new Set(cfgFields.map((f) => String(f).trim()).filter((f) => f.length > 0))
-      );
+    if (cfgFields && cfgFields.length > 0) {
+      const cleaned = Array.from(new Set(cfgFields.map((f) => String(f).trim()).filter(Boolean)));
       if (cleaned.length > 0) {
-        plotConfigTopicRef.current = selectedTopic;
         userSelectedFieldsRef.current = true;
-        plotHasConfigRef.current = true;
         mergePlotFields(cleaned);
         setSelectedPaths(cleaned);
       }
     }
-  }, [
-    mode,
-    selectedTopic,
-    topics,
-    resetPlotState,
-    loadSchemaFieldsForTopic,
-    logLine,
-    viewerConfig,
-    mergePlotFields,
-  ]);
+  }, [mode, selectedTopic, topics, resetPlotState, loadSchemaFieldsForTopic, viewerConfig, mergePlotFields]);
 
-  // Auto-start if requested via config
   useEffect(() => {
-    if (!viewerConfig?.autoStart) return;
-    if (autoStartRef.current) return;
-    if (!selectedTopic) return;
-    if (running) {
-      autoStartRef.current = true;
-      return;
-    }
+    if (!viewerConfig?.autoStart || autoStartRef.current || !selectedTopic) return;
     autoStartRef.current = true;
-    autoCollapseRef.current = true;
-    startStream();
-  }, [viewerConfig, selectedTopic, running, startStream]);
+    if (stream.state === "streaming") return;
+    if (startStream()) autoCollapseRef.current = true;
+  }, [viewerConfig, selectedTopic, stream.state, startStream]);
 
-  // Restart stream if the selected topic changes while running
-  useEffect(() => {
-    if (!running) return;
-    if (!selectedTopic) return;
-    if (selectedTopic === currentStreamTopicRef.current) return;
-    if (restartInFlightRef.current) return;
-    restartInFlightRef.current = true;
-    const run = async () => {
-      await stopStreamInternal();
-      await startStreamInternal(selectedTopic);
-      restartInFlightRef.current = false;
-    };
-    run();
-  }, [selectedTopic, running, stopStreamInternal, startStreamInternal]);
-
-  useEffect(() => {
-    if (!running) return;
-    if (!selectedTopic) return;
-    if (restartInFlightRef.current) return;
-    if (streamModeRef.current === mode) return;
-    restartInFlightRef.current = true;
-    const run = async () => {
-      logLine(`Mode changed: restarting stream (${streamModeRef.current ?? "none"} -> ${mode})`);
-      await stopStreamInternal();
-      await startStreamInternal(selectedTopic);
-      restartInFlightRef.current = false;
-    };
-    run();
-  }, [mode, running, selectedTopic, stopStreamInternal, startStreamInternal, logLine]);
-
-  const plotControls = useMemo(() => {
-    if (mode !== "plot") return undefined;
-    return (
-      <PlotControls
-        fields={plotFields}
-        selected={selectedPaths}
-        onToggleField={togglePlotField}
-        onAddField={addPlotField}
-        onClearPlot={clearPlot}
-        onReloadFields={() => {
-          const topic = topics.find((t) => t.name === selectedTopic);
-          if (topic?.type) {
-            loadSchemaFieldsForTopic(selectedTopic, topic.type);
-          } else {
-            setPlotSchemaError("Topic type not available.");
-            logLine("Reload fields: missing topic type.");
-          }
-        }}
-        loading={plotSchemaLoading}
-        schemaError={plotSchemaError}
-        maxPoints={plotMaxPoints}
-        onMaxPointsChange={setPlotMaxPoints}
-        timeWindowSec={plotWindowSec}
-        onTimeWindowSecChange={setPlotWindowSec}
-      />
-    );
-  }, [
-    mode,
-    plotFields,
-    selectedPaths,
-    togglePlotField,
-    addPlotField,
-    clearPlot,
-    plotSchemaLoading,
-    plotSchemaError,
-    topics,
-    selectedTopic,
-    loadSchemaFieldsForTopic,
-    logLine,
-    plotMaxPoints,
-    plotWindowSec,
-  ]);
+  const wanted = stream.wanted !== null;
+  const filteredTopics =
+    mode === "plot" ? topics : topics.filter((t) => modeForTopicType(t.type) === mode);
 
   return (
     <div class="wrap">
@@ -1523,31 +874,106 @@ function App() {
         <span class="pill">Image / PointCloud2 / Plot</span>
       </header>
       <main class={panelCollapsed ? "is-collapsed" : ""}>
-        <ControlPanel
-          topics={topics}
-          selectedTopic={selectedTopic}
-          setSelectedTopic={handleUserSelectTopic}
-          mode={mode}
-          onModeChange={handleModeChange}
-          running={running}
-          paused={paused}
-          onRefresh={refreshTopics}
-          onStart={startStream}
-          onStop={stopStream}
-          onPause={togglePause}
-          status={status}
-          isError={isError}
-          panelCollapsed={panelCollapsed}
-          onToggleCollapsed={() => setPanelCollapsed((v) => !v)}
-          extraControls={plotControls}
-        />
+        <section class={`panel control-panel ${panelCollapsed ? "panel-collapsed" : ""}`}>
+          <div class="panel-header">
+            <span class="panel-title">Controls</span>
+            <button
+              class="icon-btn"
+              onClick={() => setPanelCollapsed((v) => !v)}
+              aria-label={panelCollapsed ? "Expand panel" : "Collapse panel"}
+              title={panelCollapsed ? "Expand" : "Collapse"}
+            >
+              {panelCollapsed ? ">" : "<"}
+            </button>
+          </div>
+          <div class="panel-body">
+            <div class="row">
+              <div>
+                <label>View</label>
+                <select
+                  value={mode}
+                  onChange={(e) => {
+                    userModeRef.current = true;
+                    setMode((e.target as HTMLSelectElement).value as Mode);
+                  }}
+                >
+                  <option value="image">Image</option>
+                  <option value="pointcloud">PointCloud</option>
+                  <option value="plot">Plot</option>
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <div>
+                <label>Topic</label>
+                <select
+                  value={selectedTopic}
+                  onChange={(e) => {
+                    userSelectedRef.current = true;
+                    setSelectedTopic((e.target as HTMLSelectElement).value);
+                  }}
+                >
+                  {filteredTopics.length === 0 && <option value="">No matching topics found</option>}
+                  {filteredTopics.map((t) => (
+                    <option key={t.name} value={t.name}>
+                      {t.name} ({t.type})
+                    </option>
+                  ))}
+                </select>
+              </div>
+            </div>
+            <div class="row">
+              <button class="primary" onClick={refreshTopics}>Refresh topics</button>
+              <button class="primary" onClick={startStream} disabled={wanted && stream.state !== "starting"}>Start</button>
+            </div>
+            <div class="row">
+              <button class="danger" onClick={() => { updateStatus(null); session.want(null); }} disabled={!wanted}>Stop</button>
+              <button onClick={() => session.setPaused(!stream.paused)} disabled={stream.state !== "streaming"}>
+                {stream.paused ? "Resume" : "Pause"}
+              </button>
+            </div>
+            {mode === "plot" && (
+              <PlotControls
+                fields={plotFields}
+                selected={selectedPaths}
+                onToggleField={togglePlotField}
+                onAddField={addPlotField}
+                onClearPlot={clearPlot}
+                onReloadFields={() => {
+                  const topic = topics.find((t) => t.name === selectedTopic);
+                  if (topic?.type) loadSchemaFieldsForTopic(selectedTopic, topic.type);
+                  else setPlotSchemaError("Topic type not available.");
+                }}
+                loading={plotSchemaLoading}
+                schemaError={plotSchemaError}
+                maxPoints={plotMaxPoints}
+                onMaxPointsChange={setPlotMaxPoints}
+                timeWindowSec={plotWindowSec}
+                onTimeWindowSecChange={setPlotWindowSec}
+              />
+            )}
+            <div class="hint">
+              {isError ? (
+                <span class="bad">Error</span>
+              ) : (
+                <span class="ok ok-wrap">
+                  <span>OK</span>
+                  <span class="status-dot" aria-hidden="true" />
+                </span>
+              )}
+            </div>
+            {isError && status && <div class="status">{status}</div>}
+          </div>
+        </section>
         <section class="panel viewer">
           {mode === "image" ? (
-            <ImageViewer src={imageSrc} />
+            <div id="imageView">
+              <img id="img" src={imageSrc} alt="stream" />
+            </div>
           ) : mode === "pointcloud" ? (
             <PointCloudViewer3D data={pointCloudData} pointSize={0.01} />
           ) : (
-            <PlotViewer series={plotSeries} paused={paused} />
+            <PlotViewer series={plotSeries} paused={stream.paused} />
           )}
         </section>
       </main>
@@ -1555,5 +981,4 @@ function App() {
   );
 }
 
-// Mount app
 render(<App />, document.body);

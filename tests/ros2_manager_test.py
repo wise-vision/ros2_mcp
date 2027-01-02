@@ -9,1486 +9,607 @@
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 
-from unittest.mock import MagicMock, patch
-from server.ros2_manager import ROS2Manager
-import server.ros2_manager as _rm
+import array
+import asyncio
+import contextlib
 import importlib
-import rclpy
+import sys
+import types
+from types import SimpleNamespace
+from unittest.mock import MagicMock, patch
 
-# Targets are bound with patch.object (not patch("dotted.path")): on Python 3.12
-# (ROS 2 Jazzy) mock resolves dotted targets via importlib.import_module, so a test
-# that also patches import_module would resolve later targets against the mock.
-
-@patch.object(_rm, "ServiceNode")
-def test_list_topics(mock_node_cls):
-    mock_node = MagicMock()
-    mock_node.get_topic_names_and_types.return_value = [
-        ("/chatter", ["std_msgs/msg/String"]),
-        ("/sensor", ["std_msgs/msg/Float32"])
-    ]
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    result = manager.list_topics()
-
-    assert result == [
-        {
-            "topic_name": "/chatter",
-            "topic_type": "std_msgs/msg/String",
-            "request_fields": {"data": "string"},
-        },
-        {
-            "topic_name": "/sensor",
-            "topic_type": "std_msgs/msg/Float32",
-            "request_fields": {"data": "float"},
-        },
-    ]
-
-@patch.object(_rm, "ServiceNode")
-def test_list_topics_empty(mock_node_cls):
-    mock_node = MagicMock()
-    mock_node.get_topic_names_and_types.return_value = []
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    result = manager.list_topics()
-
-    assert result == [] 
-
-@patch.object(_rm.ROS2Manager, "get_request_fields")
-@patch.object(_rm, "ServiceNode")
-def test_list_services_with_services(mock_node_cls, mock_get_request_fields):
-    mock_node = MagicMock()
-    mock_node.get_service_names_and_types.return_value = [
-        ("/add_two_ints", ["example_interfaces/srv/AddTwoInts"]),
-        ("/reset_robot", ["my_msgs/srv/Reset"])
-    ]
-    mock_node_cls.return_value = mock_node
-
-    mock_get_request_fields.side_effect = [
-        {"a": "int64", "b": "int64"},
-        {"confirm": "bool"}
-    ]
-
-    manager = ROS2Manager()
-    result = manager.list_services()
-
-    assert result == [
-        {
-            "service_name": "/add_two_ints",
-            "service_type": "example_interfaces/srv/AddTwoInts",
-            "request_fields": {"a": "int64", "b": "int64"}
-        },
-        {
-            "service_name": "/reset_robot",
-            "service_type": "my_msgs/srv/Reset",
-            "request_fields": {"confirm": "bool"}
-        }
-    ]
-
-@patch.object(_rm, "ServiceNode")
-def test_list_services_empty(mock_node_cls):
-    mock_node = MagicMock()
-    mock_node.get_service_names_and_types.return_value = []
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    result = manager.list_services()
-
-    assert result == []
-
+import pytest
+from example_interfaces import action as fib_action
+from example_interfaces.action import Fibonacci
+from example_interfaces.action._fibonacci import Fibonacci_GetResult
 from example_interfaces.srv import AddTwoInts
+from rclpy.qos import QoSDurabilityPolicy, QoSHistoryPolicy, QoSPresetProfiles, QoSProfile, QoSReliabilityPolicy
+from ros_helpers import wait_for
+from std_msgs.msg import String
 
-@patch.object(_rm, "ServiceNode") 
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_success_real_type(mock_spin, mock_node_cls):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
+import server.ros2_manager as _rm
+from server.ros2_manager import ROS2Manager
 
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
+# Use patch.object, not dotted patch(): Python 3.12 resolves dotted targets via importlib.import_module.
 
-        manager = ROS2Manager()
+_rm._load_type_support(Fibonacci)  # loads its C module before tests below mock import_module
 
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-        mock_future = MagicMock()
+ACTION_TYPE = "example_interfaces/action/Fibonacci"
+ACTION_NAME = "/fibonacci"
 
-        resp = AddTwoInts.Response()
-        resp.sum = 8
-        mock_future.result.return_value = resp
-        mock_client.call_async.return_value = mock_future
-        mock_node.create_client.return_value = mock_client
 
-        result = manager.call_service(
-            service_name="/add_two_ints",
-            service_type="example_interfaces/srv/AddTwoInts",
-            fields={"a": 5, "b": 3}
-        )
+@pytest.fixture
+def mock_manager(monkeypatch):
+    node = MagicMock()
+    node.resolve_service_name = node.resolve_topic_name = lambda name: name
+    monkeypatch.setattr(_rm, "ServiceNode", lambda: node)
+    return ROS2Manager(), node
 
-        assert "result" in result
-        mock_client.wait_for_service.assert_called_once()
-        mock_client.call_async.assert_called_once()
 
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+@contextlib.contextmanager
+def _own_node(node):
+    executor = MagicMock()
+    node.resolve_service_name = lambda name: name
+    with patch.object(_rm, "Node", return_value=node), patch.object(
+        _rm, "SingleThreadedExecutor", return_value=executor
+    ):
+        yield executor
 
-# Test for serialize message
-class FakeSlotMsg:
+
+def _sub_node_and_clock(deliver):
+    node = MagicMock()
+    now = SimpleNamespace(
+        nanoseconds=0,
+        to_msg=lambda: SimpleNamespace(sec=now.nanoseconds // 1_000_000_000, nanosec=now.nanoseconds % 1_000_000_000),
+    )
+    node.get_clock.return_value = SimpleNamespace(now=lambda: now)
+    callbacks = []
+    node.create_subscription.side_effect = lambda _t, _topic, cb, _qos: callbacks.append(cb) or MagicMock()
+
+    def spin_once(timeout_sec=0.1):
+        if callbacks:
+            callbacks.pop()(deliver())
+        now.nanoseconds += 10_000_000_000
+
+    return node, spin_once
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (
+            [("/chatter", ["std_msgs/msg/String"]), ("/sensor", ["std_msgs/msg/Float32"])],
+            [
+                {"topic_name": "/chatter", "topic_type": "std_msgs/msg/String", "request_fields": {"data": "string"}},
+                {"topic_name": "/sensor", "topic_type": "std_msgs/msg/Float32", "request_fields": {"data": "float"}},
+            ],
+        ),
+        ([], []),
+    ],
+)
+def test_list_topics(mock_manager, raw, expected):
+    manager, node = mock_manager
+    node.get_topic_names_and_types.return_value = raw
+    assert manager.list_topics() == expected
+
+
+@pytest.mark.parametrize(
+    "raw, fields, expected",
+    [
+        (
+            [("/add_two_ints", ["example_interfaces/srv/AddTwoInts"]), ("/reset_robot", ["my_msgs/srv/Reset"])],
+            [{"a": "int64", "b": "int64"}, {"confirm": "bool"}],
+            [
+                {
+                    "service_name": "/add_two_ints",
+                    "service_type": "example_interfaces/srv/AddTwoInts",
+                    "request_fields": {"a": "int64", "b": "int64"},
+                },
+                {
+                    "service_name": "/reset_robot",
+                    "service_type": "my_msgs/srv/Reset",
+                    "request_fields": {"confirm": "bool"},
+                },
+            ],
+        ),
+        ([], [], []),
+    ],
+)
+def test_list_services(mock_manager, raw, fields, expected):
+    manager, node = mock_manager
+    node.get_service_names_and_types.return_value = raw
+    with patch.object(ROS2Manager, "get_request_fields", side_effect=fields):
+        assert manager.list_services() == expected
+
+
+def test_call_service_success_real_type(mock_manager):
+    manager, node = mock_manager
+    client = MagicMock()
+    client.wait_for_service.return_value = True
+    resp = AddTwoInts.Response(sum=8)
+    client.call_async.return_value = MagicMock(result=MagicMock(return_value=resp))
+    node.create_client.return_value = client
+
+    with _own_node(node):
+        result = manager.call_service("/add_two_ints", "example_interfaces/srv/AddTwoInts", {"a": 5, "b": 3})
+
+    assert "result" in result
+    client.wait_for_service.assert_called_once()
+    client.call_async.assert_called_once()
+
+
+class _SlotMsg:
     __slots__ = ["x", "y"]
+
     def __init__(self):
-        self.x = 10
-        self.y = 20
+        self.x, self.y = 10, 20
 
-def test_serialize_msg_slots():
-    rclpy.init()
-    try:
-        msg = FakeSlotMsg()
-        manager = ROS2Manager()
-        result = manager.serialize_msg(msg)
-        assert result == {"x": 10, "y": 20}
-    finally:
-        rclpy.shutdown()
 
-class FakeDataMsg:
-    def __init__(self):
-        self.data = 42
-
-def test_serialize_msg_data():
-    rclpy.init()
-    try:
-        msg = FakeDataMsg()
-        manager = ROS2Manager()
-        result = manager.serialize_msg(msg)
-        print(result)
-        assert result == 42
-    finally:
-        rclpy.shutdown()
-
-class WeirdMsg:
+class _WeirdMsg:
     def __str__(self):
         return "<weird>"
 
-def test_serialize_msg_fallback():
-    rclpy.init()
-    try:
-        msg = WeirdMsg()
-        manager = ROS2Manager()
-        result = manager.serialize_msg(msg)
-        assert result == "<weird>"
-    finally:
-        rclpy.shutdown()
 
-# Test for subscribe topic
-@patch.object(_rm, "ServiceNode")
-def test_subscribe_topic_topic_not_found(mock_node_cls):
-    mock_node = MagicMock()
-    mock_node.get_topic_names_and_types.return_value = [("/chatter", ["std_msgs/msg/String"])]
-    mock_node_cls.return_value = mock_node
+@pytest.mark.parametrize(
+    "value, expected",
+    [
+        (_SlotMsg(), {"x": 10, "y": 20}),
+        (SimpleNamespace(data=42), 42),
+        (_WeirdMsg(), "<weird>"),
+        (memoryview(array.array("d", [1.0, 2.0, 3.0])), [1.0, 2.0, 3.0]),
+        (b"hello", [104, 101, 108, 108, 111]),
+        (bytearray(b"test"), [116, 101, 115, 116]),
+        (42, 42),
+        (3.14, 3.14),
+        ("hello", "hello"),
+        (True, True),
+        (None, None),
+        ([1, 2, 3], [1, 2, 3]),
+        ({"a": 1, "b": 2}, {"a": 1, "b": 2}),
+    ],
+)
+def test_serialize_msg(mock_manager, value, expected):
+    manager, _ = mock_manager
+    assert manager.serialize_msg(value) == expected
 
-    manager = ROS2Manager()
-    manager.node = mock_node
 
-    result = manager.subscribe_topic("/not_here", "std_msgs/msg/String")
-    assert "error" in result
-    assert "not found" in result["error"]
+@pytest.mark.parametrize(
+    "topics, name, msg_type, fragment",
+    [
+        ([("/chatter", ["std_msgs/msg/String"])], "/not_here", "std_msgs/msg/String", "not found"),
+        ([("/sensor", [])], "/sensor", None, "no associated message types"),
+        ([("/sensor", ["invalid"])], "/sensor", None, "Invalid message type format"),
+    ],
+)
+def test_subscribe_topic_errors(mock_manager, topics, name, msg_type, fragment):
+    manager, node = mock_manager
+    node.get_topic_names_and_types.return_value = topics
+    assert fragment in manager.subscribe_topic(name, msg_type)["error"]
 
-@patch.object(_rm.importlib, "import_module", side_effect=ImportError("Boom"))
-@patch.object(_rm, "ServiceNode")
-def test_subscribe_topic_import_fail(mock_node_cls, mock_import):
-    mock_node = MagicMock()
-    mock_node.get_topic_names_and_types.return_value = [("/chatter", ["std_msgs/msg/String"])]
-    mock_node_cls.return_value = mock_node
 
-    manager = ROS2Manager()
-    manager.node = mock_node
+def test_subscribe_topic_import_fail(mock_manager):
+    manager, node = mock_manager
+    node.get_topic_names_and_types.return_value = [("/chatter", ["std_msgs/msg/String"])]
+    with patch.object(_rm.importlib, "import_module", side_effect=ImportError("Boom")):
+        assert "Failed to import" in manager.subscribe_topic("/chatter")["error"]
 
-    result = manager.subscribe_topic("/chatter", "std_msgs/msg/String")
-    assert "error" in result
-    assert "Failed to import" in result["error"]
 
 @patch.object(_rm, "get_service")
 @patch.object(_rm, "get_message")
 @patch.object(_rm, "deserialize_message")
-def test_call_get_messages_service_any_success(
-    mock_deserialize, mock_get_msg, mock_get_srv
-):
-    try:
-        rclpy.init()
+def test_call_get_messages_service_any_success(mock_deserialize, mock_get_msg, mock_get_srv, mock_manager):
+    manager, _ = mock_manager
+    mock_service = MagicMock()
+    mock_service.Request.return_value = MagicMock()
+    mock_get_srv.return_value = mock_service
+    mock_get_msg.side_effect = [MagicMock(), MagicMock()]
+    mock_deserialize.return_value = SimpleNamespace(get_fields_and_field_types=lambda: {"temp": "float"}, temp=22.5)
 
-        mock_request = MagicMock()
-        mock_service = MagicMock()
-        mock_service.Request.return_value = mock_request
-        mock_get_srv.return_value = mock_service
+    payload = b"\x01"
+    fake_ts = SimpleNamespace(get_fields_and_field_types=lambda: {"sec": "int32"}, sec=12345)
+    fake_response = SimpleNamespace(data=len(payload).to_bytes(4, "big") + payload, timestamps=[fake_ts])
 
-        full_datetime_cls = MagicMock()
-        sensor_msg_cls = MagicMock()
-        mock_get_msg.side_effect = [full_datetime_cls, sensor_msg_cls]
+    client = MagicMock()
+    client.wait_for_service.return_value = True
+    client.call_async.return_value = MagicMock(result=MagicMock(return_value=fake_response))
+    call_node = MagicMock()
+    call_node.create_client.return_value = client
 
-        fake_msg = MagicMock()
-        fake_msg.get_fields_and_field_types.return_value = {"temp": "float"}
-        setattr(fake_msg, "temp", 22.5)
-        mock_deserialize.return_value = fake_msg
-
-        payload = b"\x01"
-        length_bytes = len(payload).to_bytes(4, byteorder="big")
-        fake_response = MagicMock()
-        fake_response.data = length_bytes + payload
-
-        fake_ts = MagicMock()
-        fake_ts.get_fields_and_field_types.return_value = {"sec": "int32"}
-        setattr(fake_ts, "sec", 12345)
-        fake_response.timestamps = [fake_ts]
-
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-        mock_client.call.return_value = fake_response
-
-        manager = ROS2Manager()
-        manager.node.create_client = MagicMock(return_value=mock_client)
-
+    with _own_node(call_node):
         result = manager.call_get_messages_service_any(
-            {
-                "topic_name": "sensor_data",
-                "message_type": "my_msgs/msg/SensorData",
-                "number_of_msgs": 1,
-            }
+            {"topic_name": "sensor_data", "message_type": "my_msgs/msg/SensorData", "number_of_msgs": 1}
         )
 
-        assert "messages" in result
-        assert "timestamps" in result
-        assert isinstance(result["messages"], list)
-        assert isinstance(result["timestamps"], list)
-        assert result["messages"][0] == {"temp": 22.5}
-        assert result["timestamps"][0]["sec"] == 12345
-
-    finally:
-        rclpy.shutdown()
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_string_no_type_mocks(mock_node_cls):
-    from std_msgs.msg import String
-
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
-
-        manager = ROS2Manager()
-
-        mock_publisher = MagicMock()
-        mock_node.create_publisher.return_value = mock_publisher
-
-        result = manager.publish_to_topic("/chatter", "std_msgs/msg/String", {"data": "Hello"})
-
-        assert result["status"] == "published"
-        mock_node.create_publisher.assert_called_once()
-        mock_publisher.publish.assert_called_once()
-
-        published_msg = mock_publisher.publish.call_args[0][0]
-        assert isinstance(published_msg, String)
-        assert published_msg.data == "Hello"
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_invalid_topic_name(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.publish_to_topic("", "std_msgs/msg/String", {"data": "Hello"})
-    assert "error" in result
-    assert result["error"] == "Invalid topic name. It must be a non-empty string."
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_invalid_message_type(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.publish_to_topic("/chatter", "invalidtype", {"data": "Hello"})
-    assert "error" in result
-    assert result["error"] == "Invalid message type. It must be a valid ROS2 message type string."
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_invalid_data(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.publish_to_topic("/chatter", "std_msgs/msg/String", "invalid_data")
-    assert "error" in result
-    assert result["error"] == "Invalid data. It must be a dictionary."
+    assert result["messages"] == [{"temp": 22.5}]
+    assert result["timestamps"][0]["sec"] == 12345
 
 
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_spin, mock_node_cls):
-    from mavros_msgs.srv import WaypointPush
+@pytest.mark.parametrize("msg_type", ["std_msgs/msg/String", "std_msgs/String"])
+def test_publish_to_topic_string_no_type_mocks(mock_manager, msg_type):
+    manager, node = mock_manager
+    publisher = MagicMock()
+    node.create_publisher.return_value = publisher
+
+    result = asyncio.run(manager.publish_to_topic("/chatter", msg_type, {"data": "Hello"}))
+
+    assert result["status"] == "published"
+    node.create_publisher.assert_called_once()
+    publisher.publish.assert_called_once()
+    published_msg = publisher.publish.call_args[0][0]
+    assert isinstance(published_msg, String) and published_msg.data == "Hello"
+
+
+@pytest.mark.parametrize(
+    "topic, msg_type, data, fragment",
+    [
+        ("", "std_msgs/msg/String", {"data": "Hello"}, "Invalid topic name. It must be a non-empty string."),
+        ("/chatter", "invalidtype", {"data": "Hello"}, "Invalid message type. It must be a valid ROS2 message type string."),
+        ("/chatter", "std_msgs/msg/String", "invalid_data", "Invalid data. It must be a dictionary."),
+        ("/test", "fake_pkg/msg/FakeMsg", {"data": "test"}, "Failed to load"),
+    ],
+)
+def test_publish_to_topic_validation_errors(mock_manager, topic, msg_type, data, fragment):
+    manager, _ = mock_manager
+    assert fragment in asyncio.run(manager.publish_to_topic(topic, msg_type, data))["error"]
+
+
+def test_mavros_waypoint_push_int_to_float_no_type_mocks(mock_manager):
     from mavros_msgs.msg import Waypoint
+    from mavros_msgs.srv import WaypointPush
 
-    try:
-        if not rclpy.ok():
-            rclpy.init()
+    manager, node = mock_manager
+    client = MagicMock()
+    client.wait_for_service.return_value = True
+    resp = WaypointPush.Response(success=True, wp_transfered=3)
+    client.call_async.return_value = MagicMock(result=MagicMock(return_value=resp))
+    node.create_client.return_value = client
 
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
+    base = {"frame": 3, "autocontinue": True, "param1": 0, "param2": 0, "param3": 0, "param4": 0}
+    fields = {
+        "start_index": 0,
+        "waypoints": [
+            {**base, "command": 22, "is_current": True, "x_lat": 0, "y_long": 0, "z_alt": 7},
+            {**base, "command": 16, "is_current": False, "x_lat": 52.43304071995481, "y_long": 20.72276917967427, "z_alt": 7},
+            {**base, "command": 20, "is_current": False, "x_lat": 0, "y_long": 0, "z_alt": 0},
+        ],
+    }
 
-        manager = ROS2Manager()
+    with _own_node(node):
+        result = manager.call_service("/mavros/mission/push", "mavros_msgs/srv/WaypointPush", fields)
 
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-        mock_future = MagicMock()
-
-        resp = WaypointPush.Response()
-        resp.success = True
-        resp.wp_transfered = 3
-        mock_future.result.return_value = resp
-        mock_client.call_async.return_value = mock_future
-        mock_node.create_client.return_value = mock_client
-
-        fields = {
-            "start_index": 0,
-            "waypoints": [
-                {
-                    "frame": 3, "command": 22, "is_current": True, "autocontinue": True,
-                    "param1": 0, "param2": 0, "param3": 0, "param4": 0,
-                    "x_lat": 0, "y_long": 0, "z_alt": 7
-                },
-                {
-                    "frame": 3, "command": 16, "is_current": False, "autocontinue": True,
-                    "param1": 0, "param2": 0, "param3": 0, "param4": 0,
-                    "x_lat": 52.43304071995481, "y_long": 20.72276917967427, "z_alt": 7
-                },
-                {
-                    "frame": 3, "command": 20, "is_current": False, "autocontinue": True,
-                    "param1": 0, "param2": 0, "param3": 0, "param4": 0,
-                    "x_lat": 0, "y_long": 0, "z_alt": 0
-                }
-            ]
-        }
-
-        result = manager.call_service(
-            service_name="/mavros/mission/push",
-            service_type="mavros_msgs/srv/WaypointPush",
-            fields=fields
-        )
-
-        assert "result" in result
-        mock_client.wait_for_service.assert_called_once()
-        mock_client.call_async.assert_called_once()
-
-        sent_req = mock_client.call_async.call_args[0][0]
-        assert isinstance(sent_req, WaypointPush.Request)
-        assert isinstance(sent_req.start_index, int) and sent_req.start_index == 0
-        assert isinstance(sent_req.waypoints, list) and len(sent_req.waypoints) == 3
-        assert all(isinstance(w, Waypoint) for w in sent_req.waypoints)
-
-        wp0 = sent_req.waypoints[0]
-        assert isinstance(wp0.x_lat, float) and wp0.x_lat == 0.0
-        assert isinstance(wp0.y_long, float) and wp0.y_long == 0.0
-        assert isinstance(wp0.z_alt, float) and wp0.z_alt == 7.0
-        assert isinstance(wp0.param1, float) and wp0.param1 == 0.0
-
-        wp1 = sent_req.waypoints[1]
-        assert isinstance(wp1.z_alt, float) and wp1.z_alt == 7.0
+    assert "result" in result
+    sent_req = client.call_async.call_args[0][0]
+    assert isinstance(sent_req, WaypointPush.Request)
+    assert isinstance(sent_req.start_index, int) and sent_req.start_index == 0
+    assert len(sent_req.waypoints) == 3 and all(isinstance(w, Waypoint) for w in sent_req.waypoints)
+    wp0, wp1 = sent_req.waypoints[0], sent_req.waypoints[1]
+    assert all(isinstance(v, float) for v in (wp0.x_lat, wp0.y_long, wp0.z_alt, wp0.param1, wp1.z_alt))
+    assert (wp0.x_lat, wp0.y_long, wp0.z_alt, wp0.param1, wp1.z_alt) == (0.0, 0.0, 7.0, 0.0, 7.0)
 
 
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-import types
-from action_tutorials_interfaces.action import Fibonacci
-
-ACTION_TYPE = "action_tutorials_interfaces/action/Fibonacci"
-ACTION_NAME = "/fibonacci"
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
+@pytest.mark.parametrize("accepted, status", [(False, "NOT_ACCEPTED"), (True, "ACCEPTED")])
 @patch.object(_rm, "ActionClient")
-@patch.object(_rm.importlib, "import_module", return_value=types.SimpleNamespace(Fibonacci=Fibonacci))
-def test_send_action_goal_no_wait_not_accepted(mock_import, mock_action_client, mock_spin, mock_node_cls):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
+@patch.object(_rm.importlib, "import_module", return_value=SimpleNamespace(Fibonacci=Fibonacci))
+def test_send_action_goal_no_wait(mock_import, mock_action_client, mock_manager, accepted, status):
+    manager, node = mock_manager
+    client = MagicMock()
+    client.wait_for_server.return_value = True
+    mock_action_client.return_value = client
 
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
+    goal_handle = SimpleNamespace(accepted=accepted, goal_id=SimpleNamespace(uuid=b"\x01" * 16))
+    client.send_goal_async.return_value = MagicMock(result=MagicMock(return_value=goal_handle))
 
-        mgr = ROS2Manager()
+    with _own_node(node):
+        resp = manager.send_action_goal(ACTION_NAME, ACTION_TYPE, {"order": 5}, wait_for_result=False)
 
-        mock_client = MagicMock()
-        mock_client.wait_for_server.return_value = True
-        mock_action_client.return_value = mock_client
-
-        goal_handle = MagicMock()
-        goal_handle.accepted = False
-        goal_handle.goal_id = types.SimpleNamespace(uuid=b"\x01"*16)
-
-        send_future = MagicMock()
-        send_future.result.return_value = goal_handle
-        mock_client.send_goal_async.return_value = send_future
-
-        resp = mgr.send_action_goal(
-            action_name=ACTION_NAME,
-            action_type=ACTION_TYPE,
-            goal_fields={"order": 5},
-            wait_for_result=False,
-        )
-
-        assert resp["accepted"] is False
-        assert resp["status"] == "NOT_ACCEPTED"
-        assert resp["result"] is None
-
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-@patch.object(_rm, "ActionClient")
-@patch.object(_rm.importlib, "import_module", return_value=types.SimpleNamespace(Fibonacci=Fibonacci))
-def test_send_action_goal_no_wait_accepted(mock_import, mock_action_client, mock_spin, mock_node_cls):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
-
-        mgr = ROS2Manager()
-
-        mock_client = MagicMock()
-        mock_client.wait_for_server.return_value = True
-        mock_action_client.return_value = mock_client
-
-        goal_handle = MagicMock()
-        goal_handle.accepted = True
-        goal_handle.goal_id = types.SimpleNamespace(uuid=b"\x02"*16)
-        send_future = MagicMock()
-        send_future.result.return_value = goal_handle
-        mock_client.send_goal_async.return_value = send_future
-
-        resp = mgr.send_action_goal(
-            action_name=ACTION_NAME,
-            action_type=ACTION_TYPE,
-            goal_fields={"order": 5},
-            wait_for_result=False,
-        )
-
-        assert resp["accepted"] is True
-        assert resp["status"] == "ACCEPTED"
-        assert resp["result"] is None
-
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+    assert (resp["accepted"], resp["status"], resp["result"]) == (accepted, status, None)
 
 
-from action_tutorials_interfaces.action._fibonacci import Fibonacci_GetResult
-from action_tutorials_interfaces import action as fib_action
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
 @patch.object(_rm, "ActionClient")
 @patch.object(_rm.importlib, "import_module", return_value=fib_action)
-def test_send_action_goal_wait_for_result_succeeded(
-    mock_import, mock_action_client, mock_spin, mock_node_cls
-):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
+def test_send_action_goal_wait_for_result_succeeded(mock_import, mock_action_client, mock_manager):
+    manager, node = mock_manager
+    client = MagicMock()
+    client.wait_for_server.return_value = True
+    mock_action_client.return_value = client
 
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
+    resp_msg = Fibonacci_GetResult.Response(status=4, result=Fibonacci.Result(sequence=[0, 1, 1, 2, 3, 5]))
+    result_future = MagicMock(done=MagicMock(return_value=True), result=MagicMock(return_value=resp_msg))
+    goal_handle = SimpleNamespace(
+        accepted=True, goal_id=SimpleNamespace(uuid=b"\x03" * 16), get_result_async=lambda: result_future
+    )
+    client.send_goal_async.return_value = MagicMock(result=MagicMock(return_value=goal_handle))
 
-        mgr = ROS2Manager()
+    with _own_node(node):
+        resp = manager.send_action_goal(ACTION_NAME, ACTION_TYPE, {"order": 5}, wait_for_result=True, timeout_sec=5.0)
 
-        mock_client = MagicMock()
-        mock_client.wait_for_server.return_value = True
-        mock_action_client.return_value = mock_client
+    assert resp["accepted"] is True and resp["status"] == "SUCCEEDED"
+    assert resp["result"]["sequence"][-1] == 5
 
-        result_future = MagicMock()
-        result_future.done.return_value = True
-
-        resp_msg = Fibonacci_GetResult.Response()
-        resp_msg.status = 4
-        resp_msg.result = Fibonacci.Result(sequence=[0, 1, 1, 2, 3, 5])
-        result_future.result.return_value = resp_msg
-
-        goal_handle = MagicMock()
-        goal_handle.accepted = True
-        goal_handle.goal_id = types.SimpleNamespace(uuid=b"\x03" * 16)
-        goal_handle.get_result_async.return_value = result_future
-
-        send_future = MagicMock()
-        send_future.result.return_value = goal_handle
-        mock_client.send_goal_async.return_value = send_future
-
-        resp = mgr.send_action_goal(
-            action_name="/fibonacci",
-            action_type="action_tutorials_interfaces/action/Fibonacci",
-            goal_fields={"order": 5},
-            wait_for_result=True,
-            timeout_sec=5.0,
-        )
-        assert resp["accepted"] is True
-        assert resp["status"] == "SUCCEEDED"
-        assert resp["result"] is not None
-        assert resp["result"]["sequence"][-1] == 5
-
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
 
 @patch.object(_rm, "get_action_names_and_types")
 @patch.object(ROS2Manager, "get_request_fields")
-def test_list_actions_returns_actions_with_request_fields(mock_get_fields, mock_get_names):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-        mock_get_names.return_value = [
-            ("/fibonacci", ["action_tutorials_interfaces/action/Fibonacci"]),
-            ("/navigate_to_pose", ["nav2_msgs/action/NavigateToPose"]),
-        ]
+def test_list_actions_returns_actions_with_request_fields(mock_get_fields, mock_get_names, mock_manager):
+    manager, _ = mock_manager
+    mock_get_names.return_value = [
+        ("/fibonacci", [ACTION_TYPE]),
+        ("/navigate_to_pose", ["nav2_msgs/action/NavigateToPose"]),
+    ]
+    fields = {ACTION_TYPE: {"order": "int32"}, "nav2_msgs/action/NavigateToPose": {"pose": "geometry_msgs/PoseStamped"}}
+    mock_get_fields.side_effect = lambda ros_type: fields.get(ros_type, {"error": "unknown type"})
 
-        def fake_get_fields(ros_type: str):
-            if ros_type == "action_tutorials_interfaces/action/Fibonacci":
-                return {"order": "int32"}
-            elif ros_type == "nav2_msgs/action/NavigateToPose":
-                return {"pose": "geometry_msgs/PoseStamped"}
-            else:
-                return {"error": "unknown type"}
-
-        mock_get_fields.side_effect = fake_get_fields
-
-        mgr = ROS2Manager()
-        mgr.node = MagicMock()
-
-        resp = mgr.list_actions()
-
-        assert "actions" in resp
-        actions = resp["actions"]
-        assert any(a["name"] == "/fibonacci" and a["request_fields"]["order"] == "int32" for a in actions)
-        assert any(a["name"] == "/navigate_to_pose" and "pose" in a["request_fields"] for a in actions)
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
+    actions = manager.list_actions()["actions"]
+    assert any(a["name"] == "/fibonacci" and a["request_fields"]["order"] == "int32" for a in actions)
+    assert any(a["name"] == "/navigate_to_pose" and "pose" in a["request_fields"] for a in actions)
 
 
-@patch.object(rclpy, "spin_until_future_complete")
 @patch.object(_rm, "message_to_ordereddict")
 @patch.object(importlib, "import_module")
 @patch.object(_rm, "GOAL_CANCEL_RET", new={0: "OK"})
-def test_cancel_action_goal_cancel_all_success(
-    mock_import_module, mock_msg_to_dict, mock_spin
-):
-    try:
-        rclpy.init()
+def test_cancel_action_goal_cancel_all_success(mock_import_module, mock_msg_to_dict, mock_manager):
+    manager, node = mock_manager
+    sent_req = SimpleNamespace(
+        goal_info=SimpleNamespace(goal_id=SimpleNamespace(uuid=b""), stamp=SimpleNamespace(sec=0, nanosec=0))
+    )
+    mock_import_module.return_value = SimpleNamespace(CancelGoal=SimpleNamespace(Request=MagicMock(return_value=sent_req)))
+    mock_msg_to_dict.return_value = {
+        "goals_canceling": [
+            {"goal_id": {"uuid": [0x12, 0x34, 0x56, 0x78] + [0] * 12}, "stamp": {"sec": 111, "nanosec": 222}}
+        ]
+    }
 
-        class _Stamp:
-            def __init__(self):
-                self.sec = 0
-                self.nanosec = 0
+    client = MagicMock()
+    client.wait_for_service.return_value = True
+    client.call_async.return_value = MagicMock(result=MagicMock(return_value=SimpleNamespace(return_code=0)))
+    node.create_client.return_value = client
 
-        class _GoalID:
-            def __init__(self):
-                self.uuid = b""
-
-        class _GoalInfo:
-            def __init__(self):
-                self.goal_id = _GoalID()
-                self.stamp = _Stamp()
-
-        class _Request:
-            def __init__(self):
-                self.goal_info = _GoalInfo()
-
-        CancelGoal = MagicMock()
-        CancelGoal.Request = MagicMock(return_value=_Request())
-
-        fake_srv_module = MagicMock()
-        setattr(fake_srv_module, "CancelGoal", CancelGoal)
-        mock_import_module.return_value = fake_srv_module
-
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-
-        fake_response = MagicMock()
-        fake_response.return_code = 0
-
-        mock_msg_to_dict.return_value = {
-            "goals_canceling": [
-                {
-                    "goal_id": {"uuid": [0x12, 0x34, 0x56, 0x78] + [0] * 12},
-                    "stamp": {"sec": 111, "nanosec": 222},
-                }
-            ]
-        }
-
-        fake_future = MagicMock()
-        fake_future.result.return_value = fake_response
-        mock_client.call_async.return_value = fake_future
-
-        manager = ROS2Manager()
-        node = MagicMock()
-        node.create_client.return_value = mock_client
-
+    with _own_node(node) as executor:
         result = manager.cancel_action_goal(
-            node=node,
-            action_name="/my_action",
-            cancel_all=True,
-            stamp_sec=111,
-            stamp_nanosec=222,
-            wait_timeout_sec=1.5,
+            node=node, action_name="/my_action", cancel_all=True, stamp_sec=111, stamp_nanosec=222, wait_timeout_sec=1.5
         )
 
-        assert "error" not in result
-        assert result["service"] == "/my_action/_action/cancel_goal"
-        assert result["return_code"] == 0
-        assert result["return_code_text"] == "OK"
-        assert isinstance(result["goals_canceling"], list)
-        assert len(result["goals_canceling"]) == 1
+    assert "error" not in result
+    assert result["service"] == "/my_action/_action/cancel_goal"
+    assert (result["return_code"], result["return_code_text"]) == (0, "OK")
+    assert len(result["goals_canceling"]) == 1
+    assert result["goals_canceling"][0]["goal_id"].startswith("12345678")
+    assert result["goals_canceling"][0]["stamp"] == {"sec": 111, "nanosec": 222}
+    assert list(sent_req.goal_info.goal_id.uuid) == [0] * 16
+    client.wait_for_service.assert_called_once()
+    client.call_async.assert_called_once()
+    executor.spin_until_future_complete.assert_called_once()
 
-        item = result["goals_canceling"][0]
-        assert item["goal_id"].startswith("12345678")
-        assert item["stamp"] == {"sec": 111, "nanosec": 222}
 
-        sent_req = CancelGoal.Request.return_value
-        uuid_field = getattr(sent_req.goal_info.goal_id, "uuid")
-        if isinstance(uuid_field, (bytes, bytearray)):
-            assert uuid_field == bytes([0] * 16)
-        else:
-            assert list(uuid_field) == [0] * 16
-
-        mock_client.wait_for_service.assert_called_once()
-        mock_client.call_async.assert_called_once()
-        mock_spin.assert_called_once()
-
-    finally:
-        rclpy.shutdown()
-
-@patch.object(rclpy, "spin_until_future_complete")
-@patch.object(_rm, "message_to_ordereddict")
+@pytest.mark.parametrize("done, timeout", [(True, 2.5), (False, 0.1)], ids=["success", "timeout"])
+@patch.object(_rm, "message_to_ordereddict", return_value={"sequence": [1, 1, 2, 3, 5]})
 @patch.object(importlib, "import_module")
-def test_action_request_result_success(mock_import_module, mock_msg_to_dict, mock_spin):
-    try:
-        rclpy.init()
+def test_action_request_result(mock_import_module, _mock_msg_to_dict, mock_manager, done, timeout):
+    manager, call_node = mock_manager
+    sent_req = SimpleNamespace(goal_id=SimpleNamespace(uuid=None))
+    action_cls = SimpleNamespace(Impl=SimpleNamespace(GetResultService=SimpleNamespace(Request=lambda: sent_req)))
+    mock_import_module.return_value = SimpleNamespace(Fibonacci=action_cls)
 
-        class _GetResultReq:
-            def __init__(self):
-                class GID:
-                    def __init__(self):
-                        self.uuid = None
-                self.goal_id = GID()
+    client = MagicMock()
+    client.wait_for_service.return_value = True
+    fake_future = MagicMock(
+        done=MagicMock(return_value=done),
+        result=MagicMock(return_value=SimpleNamespace(status=4, result=MagicMock())),
+    )
+    client.call_async.return_value = fake_future
+    call_node.create_client.return_value = client
+    manager._hex_to_uuid_bytes = bytes.fromhex
+    goal_id_hex = "0123456789abcdef0123456789abcdef"
 
-        class _GetResultResp:
-            def __init__(self):
-                self.status = 4
-                self.result = MagicMock()
+    with _own_node(call_node) as executor:
+        out = manager.action_request_result(ACTION_NAME, ACTION_TYPE, goal_id_hex, timeout_sec=timeout)
 
-        # >>> kluczowa zmiana: ActionCls ma atrybut GetResult z .Request
-        class _GetResultType:
-            Request = MagicMock(return_value=_GetResultReq())
-
-        class _ActionCls:
-            GetResult = _GetResultType
-
-        fake_pkg_mod = MagicMock()
-        setattr(fake_pkg_mod, "Fibonacci", _ActionCls)
-        mock_import_module.return_value = fake_pkg_mod
-
-        mock_msg_to_dict.return_value = {"sequence": [1, 1, 2, 3, 5]}
-
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-
-        fake_future = MagicMock()
-        fake_future.done.return_value = True
-        fake_future.result.return_value = _GetResultResp()
-        mock_client.call_async.return_value = fake_future
-
-        mgr = ROS2Manager()
-        mgr.node.create_client = MagicMock(return_value=mock_client)
-        # lepiej zwracać bytes (tak jak realne pole UUID oczekuje)
-        mgr._hex_to_uuid_bytes = lambda h: bytes.fromhex(h)
-
-        goal_id_hex = "0123456789abcdef0123456789abcdef"
-
-        out = mgr.action_request_result(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_id_hex=goal_id_hex,
-            timeout_sec=2.5,
-        )
-
-        assert "error" not in out
+    assert "error" not in out and out["result_timeout_sec"] == timeout
+    if done:
         assert out["service"] == "/fibonacci/_action/get_result"
-        assert out["goal_id"] == goal_id_hex
-        assert out["waited"] is True
-        assert out["result_timeout_sec"] == 2.5
-        assert isinstance(out["status_code"], int)
-        assert out["status"] is not None
+        assert out["goal_id"] == goal_id_hex and out["waited"] is True
+        assert isinstance(out["status_code"], int) and out["status"] is not None
         assert out["result"] == {"sequence": [1, 1, 2, 3, 5]}
-
-        sent_req = _GetResultType.Request.return_value
-        assert isinstance(sent_req.goal_id.uuid, (bytes, bytearray))
-        assert len(sent_req.goal_id.uuid) == 16
-
-        mock_client.wait_for_service.assert_called_once()
-        mock_client.call_async.assert_called_once()
-        mock_spin.assert_called_once()
-
-    finally:
-        rclpy.shutdown()
+        assert isinstance(sent_req.goal_id.uuid, (bytes, bytearray)) and len(sent_req.goal_id.uuid) == 16
+    else:
+        assert (out["status"], out["status_code"], out["result"]) == ("TIMEOUT", 0, None)
+    client.wait_for_service.assert_called_once()
+    client.call_async.assert_called_once()
+    executor.spin_until_future_complete.assert_called_once()
 
 
-@patch.object(rclpy, "spin_until_future_complete")
+@patch.object(_rm, "message_to_ordereddict", return_value={"partial_sequence": [1, 1, 2, 3]})
 @patch.object(importlib, "import_module")
-def test_action_request_result_timeout(mock_import_module, mock_spin):
-    try:
-        rclpy.init()
+def test_action_subscribe_feedback_filters_and_collects(mock_import_module, _mock_msg_to_dict, mock_manager):
+    manager, _ = mock_manager
+    goal_id_hex = "00112233445566778899aabbccddeeff"
+    mock_import_module.return_value = SimpleNamespace(
+        Fibonacci=SimpleNamespace(Impl=SimpleNamespace(FeedbackMessage=object))
+    )
+    node, spin_once = _sub_node_and_clock(
+        lambda: SimpleNamespace(goal_id=SimpleNamespace(uuid=list(bytes.fromhex(goal_id_hex))), feedback=MagicMock())
+    )
 
-        class _GetResultReq:
-            def __init__(self):
-                class GID:
-                    def __init__(self):
-                        self.uuid = None
-                self.goal_id = GID()
-
-        # >>> tak samo jak wyżej: udajemy <Action>.GetResult
-        class _GetResultType:
-            Request = MagicMock(return_value=_GetResultReq())
-
-        class _ActionCls:
-            GetResult = _GetResultType
-
-        fake_pkg_mod = MagicMock()
-        setattr(fake_pkg_mod, "Fibonacci", _ActionCls)
-        mock_import_module.return_value = fake_pkg_mod
-
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-
-        # future, który NIE kończy się w limicie
-        fake_future = MagicMock()
-        fake_future.done.return_value = False
-        mock_client.call_async.return_value = fake_future
-
-        mgr = ROS2Manager()
-        mgr.node.create_client = MagicMock(return_value=mock_client)
-        mgr._hex_to_uuid_bytes = lambda h: bytes.fromhex(h)
-
-        goal_id_hex = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
-
-        out = mgr.action_request_result(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_id_hex=goal_id_hex,
-            timeout_sec=0.1,
+    with _own_node(node) as executor:
+        executor.spin_once.side_effect = spin_once
+        out = manager.action_subscribe_feedback(
+            ACTION_NAME, ACTION_TYPE, goal_id_hex=goal_id_hex, duration_sec=0.01, max_messages=10
         )
 
-        assert "error" not in out
-        assert out["status"] == "TIMEOUT"
-        assert out["status_code"] == 0
-        assert out["result"] is None
-        assert out["result_timeout_sec"] == 0.1
-
-        mock_client.wait_for_service.assert_called_once()
-        mock_client.call_async.assert_called_once()
-        mock_spin.assert_called_once()
-
-    finally:
-        rclpy.shutdown()
-
-class _FakeNow:
-    def __init__(self):
-        self.nanoseconds = 0
-
-    def to_msg(self):
-        class _Stamp:
-            pass
-        s = _Stamp()
-        s.sec = int(self.nanoseconds // 1_000_000_000)
-        s.nanosec = int(self.nanoseconds % 1_000_000_000)
-        return s
+    assert "error" not in out
+    assert out["topic"] == "/fibonacci/_action/feedback" and out["goal_id_filter"] == goal_id_hex
+    assert len(out["messages"]) == 1
+    item = out["messages"][0]
+    assert item["goal_id"] == goal_id_hex and item["feedback"] == {"partial_sequence": [1, 1, 2, 3]}
+    assert "sec" in item["recv_stamp"]
+    node.create_subscription.assert_called_once()
 
 
-class _FakeClock:
-    def __init__(self, now):
-        self._now = now
+def test_action_subscribe_status_collects_frames(mock_manager, monkeypatch):
+    manager, _ = mock_manager
+    uuid_hex = "deadbeefcafebabe0011223344556677"
+    fake_msg_mod = types.ModuleType("action_msgs.msg")
+    fake_msg_mod.GoalStatusArray = object
+    monkeypatch.setitem(sys.modules, "action_msgs", types.ModuleType("action_msgs"))
+    monkeypatch.setitem(sys.modules, "action_msgs.msg", fake_msg_mod)
 
-    def now(self):
-        return self._now
+    status = SimpleNamespace(
+        goal_info=SimpleNamespace(
+            goal_id=SimpleNamespace(uuid=list(bytes.fromhex(uuid_hex))), stamp=SimpleNamespace(sec=5, nanosec=6)
+        ),
+        status=2,
+    )
+    node, spin_once = _sub_node_and_clock(lambda: SimpleNamespace(status_list=[status]))
 
-@patch.object(_rm, "message_to_ordereddict")
-@patch.object(importlib, "import_module")
-@patch.object(rclpy, "spin_once")
-def test_action_subscribe_feedback_filters_and_collects(mock_spin_once, mock_import_module, mock_msg_to_dict):
-    try:
-        rclpy.init()
+    with _own_node(node) as executor:
+        executor.spin_once.side_effect = spin_once
+        out = manager.action_subscribe_status(ACTION_NAME, duration_sec=0.01, max_messages=10)
 
-        class _FeedbackMsg:
-            def __init__(self):
-                self.goal_id = types.SimpleNamespace(uuid=None)
-            feedback = MagicMock()
+    assert "error" not in out
+    assert out["topic"] == "/fibonacci/_action/status"
+    assert len(out["frames"]) == 1 and len(out["frames"][0]["statuses"]) == 1
+    st = out["frames"][0]["statuses"][0]
+    assert st["goal_id"] == uuid_hex and st["accept_stamp"] == {"sec": 5, "nanosec": 6}
+    assert isinstance(st["status_code"], int) and st["status"] is not None
+    node.create_subscription.assert_called_once()
 
-        class _Impl:
-            FeedbackMessage = _FeedbackMsg
 
-        class _ActionCls:
-            Impl = _Impl
-
-        fake_pkg_mod = MagicMock()
-        setattr(fake_pkg_mod, "Fibonacci", _ActionCls)
-        mock_import_module.return_value = fake_pkg_mod
-
-        mock_msg_to_dict.return_value = {"partial_sequence": [1, 1, 2, 3]}
-
-        mgr = ROS2Manager()
-        node = MagicMock()
-        now = _FakeNow()
-        node.get_clock.return_value = _FakeClock(now)
-        callbacks = []
-
-        def _create_subscription(_msg_type, _topic, cb, _qos):
-            callbacks.append(cb)
-            return MagicMock()
-
-        node.create_subscription.side_effect = _create_subscription
-        node.destroy_subscription = MagicMock()
-        mgr.node = node
-
-        goal_id_hex = "00112233445566778899aabbccddeeff"
-        uuid_bytes = bytes.fromhex(goal_id_hex)
-
-        def _spin_once_effect(_node, timeout_sec=0.1):
-            if callbacks:
-                cb = callbacks[0]
-                msg = _FeedbackMsg()
-                msg.goal_id.uuid = list(uuid_bytes)
-                cb(msg)
-                callbacks.clear()
-            now.nanoseconds += 10_000_000_000
-
-        mock_spin_once.side_effect = _spin_once_effect
-
-        out = mgr.action_subscribe_feedback(
-            action_name="/fibonacci",
-            action_type="example_interfaces/action/Fibonacci",
-            goal_id_hex=goal_id_hex,
-            duration_sec=0.01,
-            max_messages=10,
-        )
-
-        assert "error" not in out
-        assert out["topic"] == "/fibonacci/_action/feedback"
-        assert out["goal_id_filter"] == goal_id_hex
-        assert isinstance(out["messages"], list)
-        assert len(out["messages"]) == 1
-
-        item = out["messages"][0]
-        assert item["goal_id"] == goal_id_hex
-        assert item["feedback"] == {"partial_sequence": [1, 1, 2, 3]}
-        assert "recv_stamp" in item and "sec" in item["recv_stamp"]
-
-        node.create_subscription.assert_called_once()
-    finally:
-        rclpy.shutdown()
-
-@patch.object(rclpy, "spin_once")
-def test_action_subscribe_status_collects_frames(mock_spin_once, monkeypatch):
-    try:
-        rclpy.init()
-
-        class _GoalInfo:
-            def __init__(self, uuid_bytes, sec, nsec):
-                self.goal_id = types.SimpleNamespace(uuid=list(uuid_bytes))
-                self.stamp = types.SimpleNamespace(sec=sec, nanosec=nsec)
-
-        class _GoalStatus:
-            def __init__(self, uuid_bytes, status, sec=1, nsec=2):
-                self.goal_info = _GoalInfo(uuid_bytes, sec, nsec)
-                self.status = status
-
-        class _GoalStatusArray:
-            def __init__(self, statuses):
-                self.status_list = statuses
-
-        fake_action_msgs = types.ModuleType("action_msgs")
-        fake_action_msgs_msg = types.ModuleType("action_msgs.msg")
-        fake_action_msgs_msg.GoalStatusArray = _GoalStatusArray
-        monkeypatch.setitem(__import__("sys").modules, "action_msgs", fake_action_msgs)
-        monkeypatch.setitem(__import__("sys").modules, "action_msgs.msg", fake_action_msgs_msg)
-
-        mgr = ROS2Manager()
-        node = MagicMock()
-        now = _FakeNow()
-        node.get_clock.return_value = _FakeClock(now)
-        callbacks = []
-
-        def _create_subscription(_msg_type, _topic, cb, _qos):
-            callbacks.append(cb)
-            return MagicMock()
-
-        node.create_subscription.side_effect = _create_subscription
-        node.destroy_subscription = MagicMock()
-        mgr.node = node
-
-        uuid_hex = "deadbeefcafebabe0011223344556677"
-        uuid_bytes = bytes.fromhex(uuid_hex)
-
-        def _spin_once_effect(_node, timeout_sec=0.1):
-            if callbacks:
-                cb = callbacks[0]
-                msg = _GoalStatusArray([_GoalStatus(uuid_bytes, 2, sec=5, nsec=6)])
-                cb(msg)
-                callbacks.clear()
-            now.nanoseconds += 10_000_000_000
-
-        mock_spin_once.side_effect = _spin_once_effect
-
-        out = mgr.action_subscribe_status(
-            action_name="/fibonacci",
-            duration_sec=0.01,
-            max_messages=10,
-        )
-
-        assert "error" not in out
-        assert out["topic"] == "/fibonacci/_action/status"
-        assert isinstance(out["frames"], list)
-        assert len(out["frames"]) == 1
-
-        frame = out["frames"][0]
-        assert isinstance(frame["statuses"], list) and len(frame["statuses"]) == 1
-        st = frame["statuses"][0]
-        assert st["goal_id"] == uuid_hex
-        assert st["accept_stamp"] == {"sec": 5, "nanosec": 6}
-        assert isinstance(st["status_code"], int)
-        assert st["status"] is not None
-
-        node.create_subscription.assert_called_once()
-    finally:
-        rclpy.shutdown()
-
-from rclpy.qos import (
-    QoSProfile,
-    QoSReliabilityPolicy,
-    QoSDurabilityPolicy,
-    QoSHistoryPolicy,
-)
-from rclpy.executors import SingleThreadedExecutor
-from std_msgs.msg import String
-import time
-
-def test_get_qos_for_publisher_topic_superset_real_subs():
-    rclpy.init()
-    try:
-        topic = "/qos_integration_test"
-
-        sub_a_node = rclpy.create_node("sub_a_node")
-        sub_b_node = rclpy.create_node("sub_b_node")
-
-        qos_a = QoSProfile(
+def test_get_qos_for_publisher_topic_superset_real_subs(manager, peer):
+    topic = "/qos_integration_test"
+    for qos in (
+        QoSProfile(
             reliability=QoSReliabilityPolicy.RELIABLE,
             durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=10,
-        )
-        qos_b = QoSProfile(
+        ),
+        QoSProfile(
             reliability=QoSReliabilityPolicy.BEST_EFFORT,
             durability=QoSDurabilityPolicy.VOLATILE,
             history=QoSHistoryPolicy.KEEP_LAST,
             depth=3,
-        )
+        ),
+    ):
+        peer.node.create_subscription(String, topic, lambda _m: None, qos)
+    wait_for(lambda: len(manager.node.get_subscriptions_info_by_topic(topic)) == 2, "both subs discovered")
 
-        sub_a = sub_a_node.create_subscription(String, topic, lambda m: None, qos_a)
-        sub_b = sub_b_node.create_subscription(String, topic, lambda m: None, qos_b)
-
-        inspector_node = rclpy.create_node("inspector_node")
-
-        from server.ros2_manager import ROS2Manager
-        manager = ROS2Manager()
-        manager.node = inspector_node
-
-        # Discovery
-        exec = SingleThreadedExecutor()
-        exec.add_node(sub_a_node)
-        exec.add_node(sub_b_node)
-        exec.add_node(inspector_node)
-
-        for _ in range(10):
-            exec.spin_once(timeout_sec=0.05)
-            time.sleep(0.01)
-
-        qos = manager.get_qos_for_publisher_topic(inspector_node, topic)
-
-        assert qos.reliability == QoSReliabilityPolicy.RELIABLE
-        assert qos.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL
-        assert qos.history == QoSHistoryPolicy.KEEP_LAST
-        if qos.depth != 0:
-            assert qos.depth >= 10
-
-    finally:
-        try:
-            sub_a_node.destroy_subscription(sub_a)
-            sub_b_node.destroy_subscription(sub_b)
-        except Exception:
-            # best-effort cleanup: ignore errors while destroying subscriptions/nodes
-            # (some ROS2 implementations may already have shut down resources)
-            pass
-        try:
-            sub_a_node.destroy_node()
-            sub_b_node.destroy_node()
-        except Exception:
-            # best-effort cleanup: ignore errors while destroying subscriptions/nodes
-            # (some ROS2 implementations may already have shut down resources)
-            pass
-        try:
-            inspector_node.destroy_node()
-        except Exception:
-            # best-effort cleanup: ignore errors while destroying subscriptions/nodes
-            # (some ROS2 implementations may already have shut down resources)
-            pass
-        rclpy.shutdown()
+    qos = manager.get_qos_for_publisher_topic(manager.node, topic)
+    assert qos.reliability == QoSReliabilityPolicy.RELIABLE
+    assert qos.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL
+    assert qos.history == QoSHistoryPolicy.KEEP_LAST
+    if qos.depth != 0:
+        assert qos.depth >= 10
 
 
-
-from unittest.mock import patch, MagicMock
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_uses_selected_qos(mock_node_cls):
-    from std_msgs.msg import String
-    from server.ros2_manager import ROS2Manager
-
-    rclpy.init()
+def test_publish_to_topic_uses_selected_qos(mock_manager):
+    manager, node = mock_manager
     chosen_qos = QoSProfile(
         reliability=QoSReliabilityPolicy.RELIABLE,
         durability=QoSDurabilityPolicy.TRANSIENT_LOCAL,
         history=QoSHistoryPolicy.KEEP_LAST,
         depth=5,
     )
-
-    mock_node = MagicMock()
-    mock_publisher = MagicMock()
-    mock_node.create_publisher.return_value = mock_publisher
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
+    node.create_publisher.return_value = MagicMock()
     manager.get_qos_for_publisher_topic = MagicMock(return_value=chosen_qos)
 
-    result = manager.publish_to_topic("/chatter", "std_msgs/msg/String", {"data": "hello"})
+    result = asyncio.run(manager.publish_to_topic("/chatter", "std_msgs/msg/String", {"data": "hello"}))
 
     assert result["status"] == "published"
-    args, kwargs = mock_node.create_publisher.call_args
-    assert args[0] is String
-    assert args[1] == "/chatter"
-    passed_qos = args[2]
-    assert isinstance(passed_qos, QoSProfile)
-    assert passed_qos.reliability == QoSReliabilityPolicy.RELIABLE
-    assert passed_qos.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL
-    assert passed_qos.history == QoSHistoryPolicy.KEEP_LAST
-    assert passed_qos.depth == 5
-
-# Test for list_interfaces
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm, "get_interfaces")
-def test_list_interfaces_success(mock_get_interfaces, mock_node_cls):
-    mock_get_interfaces.return_value = {
-        "std_msgs": ["msg/String", "msg/Int32"],
-        "example_interfaces": ["srv/AddTwoInts"]
-    }
-    
-    manager = ROS2Manager()
-    result = manager.list_interfaces()
-    
-    assert "std_msgs/msg/String" in result
-    assert "std_msgs/msg/Int32" in result
-    assert "example_interfaces/srv/AddTwoInts" in result
-    assert len(result) == 3
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm, "get_interfaces")
-def test_list_interfaces_empty(mock_get_interfaces, mock_node_cls):
-    mock_get_interfaces.return_value = {}
-    
-    manager = ROS2Manager()
-    result = manager.list_interfaces()
-    
-    assert result == []
-
-
-# Test for get_request_fields with various message types
-@patch.object(_rm, "ServiceNode")
-def test_get_request_fields_msg_two_part(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.get_request_fields("std_msgs/String")
-    
-    assert "data" in result
-    assert result["data"] == "string"
-
-
-@patch.object(_rm, "ServiceNode")
-def test_get_request_fields_msg_three_part(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.get_request_fields("std_msgs/msg/String")
-    
-    assert "data" in result
-    assert result["data"] == "string"
-
-
-@patch.object(_rm, "ServiceNode")
-def test_get_request_fields_srv_three_part(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.get_request_fields("example_interfaces/srv/AddTwoInts")
-    
-    assert "a" in result
-    assert "b" in result
-
-
-@patch.object(_rm, "ServiceNode")
-def test_get_request_fields_invalid_format(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.get_request_fields("invalid")
-    
-    assert "error" in result
-    assert "Invalid type format" in result["error"]
-
-
-@patch.object(_rm, "ServiceNode")
-def test_get_request_fields_nonexistent_package(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.get_request_fields("fake_pkg/msg/FakeMsg")
-    
-    assert "error" in result
-    assert "Failed to load" in result["error"]
-
-
-# Test subscribe_topic with various scenarios
-@patch.object(_rm, "ServiceNode")
-def test_subscribe_topic_no_types(mock_node_cls):
-    mock_node = MagicMock()
-    mock_node.get_topic_names_and_types.return_value = [("/sensor", [])]
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    manager.node = mock_node
-
-    result = manager.subscribe_topic("/sensor")
-    assert "error" in result
-    assert "no associated message types" in result["error"]
-
-
-@patch.object(_rm, "ServiceNode")
-def test_subscribe_topic_invalid_message_format(mock_node_cls):
-    mock_node = MagicMock()
-    mock_node.get_topic_names_and_types.return_value = [("/sensor", ["invalid"])]
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    manager.node = mock_node
-
-    result = manager.subscribe_topic("/sensor")
-    assert "error" in result
-    assert "Invalid message type format" in result["error"]
-
-
-# Test call_service edge cases
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_invalid_format(mock_spin, mock_node_cls):
-    manager = ROS2Manager()
-    
-    result = manager.call_service("/test", "invalid_format", {})
-    
-    assert "error" in result
-    assert "Invalid service type format" in result["error"]
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_timeout(mock_spin, mock_node_cls):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
-
-        manager = ROS2Manager()
-
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = False
-        mock_node.create_client.return_value = mock_client
-
-        result = manager.call_service(
-            "/test_service",
-            "example_interfaces/srv/AddTwoInts",
-            {"a": 1, "b": 2}
-        )
-
-        assert "error" in result
-        assert "not available" in result["error"]
-
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "spin_until_future_complete")
-def test_call_service_failed_result(mock_spin, mock_node_cls):
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
-
-        manager = ROS2Manager()
-
-        mock_client = MagicMock()
-        mock_client.wait_for_service.return_value = True
-        mock_future = MagicMock()
-        mock_future.result.return_value = None
-        mock_client.call_async.return_value = mock_future
-        mock_node.create_client.return_value = mock_client
-
-        result = manager.call_service(
-            "/test_service",
-            "example_interfaces/srv/AddTwoInts",
-            {"a": 1, "b": 2}
-        )
-
-        assert "error" in result
-        assert "Service call failed" in result["error"]
-
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-# Test serialize_msg with more complex types
-def test_serialize_msg_memoryview():
-    rclpy.init()
-    try:
-        import array
-        data = array.array('d', [1.0, 2.0, 3.0])
-        mv = memoryview(data)
-        
-        manager = ROS2Manager()
-        result = manager.serialize_msg(mv)
-        
-        assert isinstance(result, list)
-        assert result == [1.0, 2.0, 3.0]
-    finally:
-        rclpy.shutdown()
-
-
-def test_serialize_msg_bytes():
-    rclpy.init()
-    try:
-        data = b"hello"
-        
-        manager = ROS2Manager()
-        result = manager.serialize_msg(data)
-        
-        assert isinstance(result, list)
-        assert result == [104, 101, 108, 108, 111]
-    finally:
-        rclpy.shutdown()
-
-
-def test_serialize_msg_bytearray():
-    rclpy.init()
-    try:
-        data = bytearray(b"test")
-        
-        manager = ROS2Manager()
-        result = manager.serialize_msg(data)
-        
-        assert isinstance(result, list)
-    finally:
-        rclpy.shutdown()
-
-
-def test_serialize_msg_primitives():
-    rclpy.init()
-    try:
-        manager = ROS2Manager()
-        
-        assert manager.serialize_msg(42) == 42
-        assert manager.serialize_msg(3.14) == 3.14
-        assert manager.serialize_msg("hello") == "hello"
-        assert manager.serialize_msg(True) == True
-        assert manager.serialize_msg(None) is None
-    finally:
-        rclpy.shutdown()
-
-
-def test_serialize_msg_list():
-    rclpy.init()
-    try:
-        manager = ROS2Manager()
-        result = manager.serialize_msg([1, 2, 3])
-        
-        assert result == [1, 2, 3]
-    finally:
-        rclpy.shutdown()
-
-
-def test_serialize_msg_dict():
-    rclpy.init()
-    try:
-        manager = ROS2Manager()
-        result = manager.serialize_msg({"a": 1, "b": 2})
-        
-        assert result == {"a": 1, "b": 2}
-    finally:
-        rclpy.shutdown()
-
-
-# Test publish_to_topic edge cases
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_two_part_format(mock_node_cls):
-    from std_msgs.msg import String
-
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
-
-        manager = ROS2Manager()
-
-        mock_publisher = MagicMock()
-        mock_node.create_publisher.return_value = mock_publisher
-
-        result = manager.publish_to_topic("/test", "std_msgs/String", {"data": "Hi"})
-
-        assert result["status"] == "published"
-        mock_publisher.publish.assert_called_once()
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_invalid_format_single_part(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.publish_to_topic("/test", "invalid", {"data": "test"})
-    
-    assert "error" in result
-    # Should match the actual error message from the code
-    assert "valid ROS2 message type" in result["error"]
-
-
-@patch.object(_rm, "ServiceNode")
-def test_publish_to_topic_nonexistent_package(mock_node_cls):
-    manager = ROS2Manager()
-    result = manager.publish_to_topic("/test", "fake_pkg/msg/FakeMsg", {"data": "test"})
-    
-    assert "error" in result
-    assert "Failed to load" in result["error"]
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.importlib, "import_module")
-def test_publish_to_topic_publish_exception(mock_import, mock_node_cls):
-    from std_msgs.msg import String
-    
-    try:
-        if not rclpy.ok():
-            rclpy.init()
-
-        mock_module = MagicMock()
-        mock_module.String = String
-        mock_import.return_value = mock_module
-
-        mock_node = MagicMock()
-        mock_node_cls.return_value = mock_node
-
-        manager = ROS2Manager()
-
-        mock_publisher = MagicMock()
-        mock_publisher.publish.side_effect = Exception("Publish failed")
-        mock_node.create_publisher.return_value = mock_publisher
-
-        result = manager.publish_to_topic("/test", "std_msgs/msg/String", {"data": "test"})
-
-        assert "error" in result
-        assert "Failed to publish" in result["error"]
-    finally:
-        if rclpy.ok():
-            rclpy.shutdown()
-
-
-# Test QoS profile determination
-@patch.object(_rm, "ServiceNode")
-def test_get_qos_profile_no_publishers(mock_node_cls):
-    from rclpy.qos import QoSPresetProfiles
-    
-    mock_node = MagicMock()
-    mock_node.get_publishers_info_by_topic.return_value = []
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    qos = manager.get_qos_profile_for_topic(manager.node, "/test_topic")
-
-    assert qos == QoSPresetProfiles.SYSTEM_DEFAULT.value
-
-
-@patch.object(_rm, "ServiceNode")
-def test_get_qos_profile_all_reliable(mock_node_cls):
-    from rclpy.qos import QoSReliabilityPolicy
-    
-    mock_node = MagicMock()
-    
-    mock_pub_info = MagicMock()
-    mock_pub_info.qos_profile.reliability = QoSReliabilityPolicy.RELIABLE
-    mock_pub_info.qos_profile.durability = MagicMock()
-    
-    mock_node.get_publishers_info_by_topic.return_value = [mock_pub_info, mock_pub_info]
-    mock_node_cls.return_value = mock_node
-
-    manager = ROS2Manager()
-    qos = manager.get_qos_profile_for_topic(manager.node, "/test_topic")
-
-    assert qos.reliability == QoSReliabilityPolicy.RELIABLE
-
-
-# Test shutdown
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "ok")
-@patch.object(_rm.rclpy, "shutdown")
-def test_shutdown_success(mock_shutdown, mock_ok, mock_node_cls):
-    mock_ok.return_value = True
-    
-    manager = ROS2Manager()
-    manager.shutdown()
-    
-    mock_shutdown.assert_called_once()
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "ok")
-@patch.object(_rm.rclpy, "shutdown")
-def test_shutdown_not_initialized(mock_shutdown, mock_ok, mock_node_cls):
-    mock_ok.return_value = False
-    
-    manager = ROS2Manager()
-    manager.shutdown()
-    
-    mock_shutdown.assert_not_called()
-
-
-@patch.object(_rm, "ServiceNode")
-@patch.object(_rm.rclpy, "ok")
-@patch.object(_rm.rclpy, "shutdown")
-def test_shutdown_exception(mock_shutdown, mock_ok, mock_node_cls):
-    mock_ok.return_value = True
-    mock_shutdown.side_effect = Exception("Shutdown error")
-    
-    manager = ROS2Manager()
-    # Should not raise exception
-    manager.shutdown()
+    msg_cls, topic, passed_qos = node.create_publisher.call_args.args
+    assert msg_cls is String and topic == "/chatter"
+    assert (passed_qos.reliability, passed_qos.durability, passed_qos.history, passed_qos.depth) == (
+        QoSReliabilityPolicy.RELIABLE,
+        QoSDurabilityPolicy.TRANSIENT_LOCAL,
+        QoSHistoryPolicy.KEEP_LAST,
+        5,
+    )
+
+
+@pytest.mark.parametrize(
+    "raw, expected",
+    [
+        (
+            {"std_msgs": ["msg/String", "msg/Int32"], "example_interfaces": ["srv/AddTwoInts"]},
+            {"std_msgs/msg/String", "std_msgs/msg/Int32", "example_interfaces/srv/AddTwoInts"},
+        ),
+        ({}, set()),
+    ],
+)
+def test_list_interfaces(mock_manager, raw, expected):
+    manager, _ = mock_manager
+    with patch.object(_rm, "get_interfaces", return_value=raw):
+        result = manager.list_interfaces()
+    assert set(result) == expected and len(result) == len(expected)
+
+
+@pytest.mark.parametrize(
+    "ros_type, expected_key, expected_val",
+    [
+        ("std_msgs/String", "data", "string"),
+        ("std_msgs/msg/String", "data", "string"),
+        ("example_interfaces/srv/AddTwoInts", "a", "int64"),
+        ("invalid", "error", "Invalid type format"),
+        ("fake_pkg/msg/FakeMsg", "error", "Failed to load"),
+    ],
+)
+def test_get_request_fields(mock_manager, ros_type, expected_key, expected_val):
+    manager, _ = mock_manager
+    assert expected_val in manager.get_request_fields(ros_type)[expected_key]
+
+
+def test_call_service_invalid_format(mock_manager):
+    manager, _ = mock_manager
+    assert "Invalid service type format" in manager.call_service("/test", "invalid_format", {})["error"]
+
+
+@pytest.mark.parametrize(
+    "available, fragment",
+    [(False, "not available"), (True, "Service call failed")],
+    ids=["timeout", "failed_result"],
+)
+def test_call_service_errors(mock_manager, available, fragment):
+    manager, node = mock_manager
+    client = MagicMock()
+    client.wait_for_service.return_value = available
+    client.call_async.return_value = MagicMock(result=MagicMock(return_value=None))
+    node.create_client.return_value = client
+
+    with _own_node(node):
+        result = manager.call_service("/test_service", "example_interfaces/srv/AddTwoInts", {"a": 1, "b": 2})
+
+    assert fragment in result["error"]
+
+
+def test_publish_to_topic_publish_exception(mock_manager):
+    manager, node = mock_manager
+    publisher = MagicMock()
+    publisher.publish.side_effect = Exception("Publish failed")
+    node.create_publisher.return_value = publisher
+
+    with patch.object(_rm.importlib, "import_module", return_value=SimpleNamespace(String=String)):
+        result = asyncio.run(manager.publish_to_topic("/test", "std_msgs/msg/String", {"data": "test"}))
+
+    assert "Failed to publish" in result["error"]
+
+
+def test_get_qos_profile_for_topic(mock_manager):
+    manager, node = mock_manager
+    node.get_publishers_info_by_topic.return_value = []
+    assert manager.get_qos_profile_for_topic(manager.node, "/test_topic") == QoSPresetProfiles.SYSTEM_DEFAULT.value
+
+    pub_info = SimpleNamespace(qos_profile=SimpleNamespace(reliability=QoSReliabilityPolicy.RELIABLE, durability=MagicMock()))
+    node.get_publishers_info_by_topic.return_value = [pub_info, pub_info]
+    assert manager.get_qos_profile_for_topic(manager.node, "/test_topic").reliability == QoSReliabilityPolicy.RELIABLE
+
+
+@pytest.mark.parametrize(
+    "ok, side_effect, called",
+    [(True, None, True), (False, None, False), (True, Exception("Shutdown error"), True)],
+    ids=["success", "not_initialized", "exception"],
+)
+def test_shutdown(mock_manager, ok, side_effect, called):
+    manager, _ = mock_manager
+    with patch.object(_rm.rclpy, "ok", return_value=ok), patch.object(
+        _rm.rclpy, "shutdown", side_effect=side_effect
+    ) as mock_shutdown:
+        manager.shutdown()
+    assert mock_shutdown.called is called

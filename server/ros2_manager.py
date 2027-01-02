@@ -9,9 +9,14 @@
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
 
+import asyncio
 import rclpy
+from rclpy.duration import Duration as RclpyDuration
 from rclpy.node import Node
+from contextlib import ExitStack
 import importlib
+import math
+import numbers
 import os
 import threading
 from typing import Any
@@ -23,27 +28,46 @@ from rosidl_runtime_py.utilities import get_service, get_message
 from rosidl_runtime_py.set_message import set_message_fields
 from rosidl_runtime_py import message_to_ordereddict
 
-from rclpy.action import get_action_names_and_types
 from dateutil import parser
 import numpy as np
 import array
+import contextlib
 from PIL import Image as PILImage
 import base64
 import io
 import time
-from rclpy.task import Future
-from builtin_interfaces.msg import Time, Duration
-from std_msgs.msg import Header
-from sensor_msgs.msg import Image, CompressedImage
+import uuid
 from rclpy.executors import SingleThreadedExecutor
+from rclpy.parameter import Parameter
 from rclpy.qos import QoSDurabilityPolicy
 from rclpy.qos import QoSPresetProfiles
-from rclpy.qos import QoSReliabilityPolicy
 from rclpy.action import ActionClient
+from unique_identifier_msgs.msg import UUID
 from rclpy.qos import QoSProfile, QoSReliabilityPolicy, QoSHistoryPolicy
 
-QOS_DEPTH = 1_000
+from .image_decode import IMAGE_MSG_TYPES, decode_image_messages, open_compressed_image
+from .timed_publish import (
+    PUBLISH_ACK_TIMEOUT_SEC,
+    wait_until_acknowledged,
+    STOPPED_BY_NEWER_PUBLISH,
+    TimedPublishRegistry,
+    run_registered_timed_publish,
+    validate_timed_publish_args,
+)
+
+try:
+    from rclpy.action import get_action_names_and_types
+except ImportError:  # rclpy 11.1 (Rolling) dropped the function for a Node method
+
+    def get_action_names_and_types(node):
+        return node.get_action_names_and_types()
+
+
 SUBCRIPTION_DURATION_TIME = 5.0
+SERVICE_CALL_TIMEOUT_SEC = 30.0
+GOAL_RESPONSE_TIMEOUT_SEC = 10.0
+# rclpy's nanosecond clock overflows at ~9.2e9 s.
+_MAX_SPIN_TIMEOUT_SEC = 1e9
 GOAL_STATUS = {
     -1: "NOT_ACCEPTED",
     0: "UNKNOWN",
@@ -82,9 +106,10 @@ def _parse_env_float(name: str, default: float) -> float:
     if val is None:
         return default
     try:
-        return float(val)
+        number = float(val)
     except ValueError:
         return default
+    return number if math.isfinite(number) else default
 
 
 def _is_container_environment() -> bool:
@@ -92,12 +117,227 @@ def _is_container_environment() -> bool:
         if os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv"):
             return True
 
-        # Fallback for container runtimes that don't expose the marker files.
         with open("/proc/1/cgroup", "rt", encoding="utf-8", errors="ignore") as f:
             cgroup = f.read()
         return any(token in cgroup for token in ("docker", "containerd", "kubepods", "podman", "libpod"))
     except Exception:
         return False
+
+
+def _is_positive_finite(value) -> bool:
+    return isinstance(value, numbers.Real) and not isinstance(value, bool) and 0 < value < math.inf
+
+
+def _duration_error(name: str, value) -> str | None:
+    if isinstance(value, bool) or not isinstance(value, numbers.Real) or not 0 <= value < math.inf:
+        return f"{name} must be a finite number of at least 0, got {value!r}."
+    return None
+
+
+def _fresh_default_qos() -> QoSProfile:
+    """Copy of SYSTEM_DEFAULT: the preset itself is a process-wide singleton."""
+    base = QoSPresetProfiles.SYSTEM_DEFAULT.value
+    return QoSProfile(
+        depth=base.depth,
+        reliability=base.reliability,
+        durability=base.durability,
+        history=base.history,
+        deadline=base.deadline,
+        lifespan=base.lifespan,
+        liveliness=base.liveliness,
+        liveliness_lease_duration=base.liveliness_lease_duration,
+        avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
+    )
+
+
+# Best-effort publishers need time to connect before publishing and to flush before destroy.
+BEST_EFFORT_PAUSE_SEC = 0.1
+
+
+async def _wait_for_acknowledgment(pub) -> bool:
+    """Wait without blocking for reliable subscribers to ack; exceptions return False (message is already sent)."""
+
+    def acknowledged() -> bool:
+        return bool(pub.wait_for_all_acked(RclpyDuration(seconds=0)))
+
+    try:
+        return await wait_until_acknowledged(acknowledged, PUBLISH_ACK_TIMEOUT_SEC)
+    except Exception:
+        return False
+
+
+# Humble lacks Subscription.get_publisher_count; settle once a publisher appears.
+_SUBSCRIBE_SETTLE_SEC = 1.0
+
+
+class TopicReceiver:
+    def __init__(self, get_qos, node, msg_class, topic_name, duration, message_limit):
+        self._get_qos = get_qos
+        self._node = node
+        self._msg_class = msg_class
+        self._topic_name = topic_name
+        self._duration = duration
+        self._message_limit = message_limit
+        self.received: list[Any] = []
+        self.done = False
+        self.publisher_count: int | None = None
+        self._subscription = None
+        self._qos_key = None
+        self._ready_at = None
+
+        limit = _parse_env_float("MCP_ROS_SUBSCRIBE_DISCOVERY_SEC", 5.0)
+        self._start = time.monotonic()
+        self._discovery_end = self._start + (max(0.0, limit) if math.isfinite(limit) else 5.0)
+        self._seen_at = self._start if self._publisher_visible() else None
+        self._subscribe()
+
+    def _publisher_visible(self) -> bool:
+        try:
+            return bool(self._node.count_publishers(self._topic_name))
+        except RuntimeError:
+            return False
+
+    def _subscribe(self) -> None:
+        qos = self._get_qos(self._node, self._topic_name)
+        qos_key = (qos.reliability, qos.durability)
+        if qos_key == self._qos_key:
+            return
+        if self._subscription is not None:
+            self._node.destroy_subscription(self._subscription)
+        self._subscription = self._node.create_subscription(
+            self._msg_class, self._topic_name, self.received.append, qos
+        )
+        self._qos_key = qos_key
+
+    def _count_publishers(self) -> None:
+        count_matched = getattr(self._subscription, "get_publisher_count", None)
+        try:
+            self.publisher_count = (
+                count_matched() if count_matched is not None else self._node.count_publishers(self._topic_name)
+            )
+        except RuntimeError:
+            # Unavailable count must not prevent delivery.
+            self.publisher_count = None
+
+    def update(self) -> float:
+        now = time.monotonic()
+        deadline = None
+        # Re-match QoS if a publisher appeared after the call started.
+        if self._seen_at is None and not self.received and self._publisher_visible():
+            self._seen_at = now
+            self._subscribe()
+
+        if self._ready_at is None:
+            count_matched = getattr(self._subscription, "get_publisher_count", None)
+            self._count_publishers()
+            deadline = self._discovery_end
+            if count_matched is None and self._seen_at is not None:
+                deadline = min(deadline, self._seen_at + _SUBSCRIBE_SETTLE_SEC)
+            matched = count_matched is not None and bool(self.publisher_count)
+            if self.received or matched or self.publisher_count is None or now >= deadline:
+                self._ready_at = now
+
+        if self._ready_at is not None:
+            deadline = self._ready_at + self._duration if self._duration else None
+            limit_reached = self._message_limit and len(self.received) >= self._message_limit
+            if limit_reached or (deadline is not None and now >= deadline):
+                self.done = True
+                if self.publisher_count == 0:
+                    self._count_publishers()
+                self._node.destroy_subscription(self._subscription)
+        return deadline - now if deadline is not None else 0.1
+
+    def discovery_info(self) -> dict:
+        matched = hasattr(self._subscription, "get_publisher_count")
+        found_at = self._ready_at if self._ready_at is not None else time.monotonic()
+        if not matched and self._seen_at is not None:
+            found_at = min(found_at, self._seen_at)
+        return {
+            "discovery_wait_s": round(found_at - self._start, 3),
+            "publisher_count": self.publisher_count,
+            "publisher_count_source": "matched" if matched else "graph",
+        }
+
+
+def receive_topics(executor, receivers: list[TopicReceiver]) -> None:
+    while rclpy.ok():
+        waits = []
+        for receiver in receivers:
+            if not receiver.done:
+                wait = receiver.update()
+                if not receiver.done:
+                    waits.append(wait)
+        if not waits:
+            break
+        executor.spin_once(timeout_sec=min(0.1, *waits))
+
+
+@contextlib.contextmanager
+def _private_node(server_node):
+    """A node and executor for one call: spinning server_node here can deadlock rclpy.
+
+    Resolve names on server_node first: Humble's ActionClient ignores remappings that newer distros apply.
+    """
+    node = Node(
+        f"mcp_call_{uuid.uuid4().hex[:12]}",
+        context=server_node.context,
+        namespace=server_node.get_namespace(),
+        start_parameter_services=False,
+        enable_rosout=False,
+        use_global_arguments=False,
+        cli_args=["--ros-args", "-r", "/clock:=" + server_node.resolve_topic_name("/clock")],
+        parameter_overrides=[
+            Parameter("start_type_description_service", value=False),
+            Parameter("use_sim_time", value=bool(server_node.get_parameter("use_sim_time").value)),
+        ],
+    )
+    executor = None
+    try:
+        executor = SingleThreadedExecutor(context=node.context)
+        executor.add_node(node)
+        yield node, executor
+    finally:
+        # Cleanup errors must not mask the result of a call the robot already executed.
+        if executor is not None:
+            with contextlib.suppress(Exception):
+                executor.shutdown()
+        with contextlib.suppress(Exception):
+            node.destroy_node()
+
+
+@contextlib.contextmanager
+def _action_client(node, action_cls, action_name):
+    """Destroy the action client explicitly: destroy_node does not."""
+    client = ActionClient(node, action_cls, action_name)
+    try:
+        yield client
+    finally:
+        with contextlib.suppress(Exception):
+            client.destroy()
+
+
+def _resolve(server_node, name: str) -> str:
+    return server_node.resolve_service_name(name)
+
+
+def _action_entity(server_node, action_name: str, entity: str) -> str:
+    # Remappings target the action name, not the /_action/<entity> suffix.
+    return _resolve(server_node, action_name.rstrip("/")) + "/_action/" + entity
+
+
+_type_support_lock = threading.Lock()
+
+
+def _load_type_support(interface) -> None:
+    """Serialize C type-support import: generated code marks outer class loaded before nested types."""
+    metaclass = type(interface)
+    with _type_support_lock:
+        if getattr(metaclass, "_TYPE_SUPPORT", True) is None:
+            metaclass.__import_type_support__()
+
+
+def _clamp_timeout(timeout_sec):
+    return None if timeout_sec is None else min(timeout_sec, _MAX_SPIN_TIMEOUT_SEC)
 
 
 class ServiceNode(Node):
@@ -112,7 +352,8 @@ class ROS2Manager:
         self._discovery_warmup_lock = threading.Lock()
         self._streams_lock = threading.Lock()
         self._streams: dict[str, "_MCPStreamSession"] = {}
-
+        # Event loop only, see server/timed_publish.py.
+        self._timed_publish_registry = TimedPublishRegistry()
     def _get_topic_type(self, topic_name: str) -> str | None:
         try:
             for name, types in self.node.get_topic_names_and_types():
@@ -123,7 +364,6 @@ class ROS2Manager:
         return None
 
     def _new_session_id(self) -> str:
-        # Short, URL-safe session id for use by UI clients.
         return secrets.token_urlsafe(10)
 
     def _load_msg_class(self, msg_type: str):
@@ -147,16 +387,9 @@ class ROS2Manager:
         jpeg_quality: int,
     ) -> dict:
         if msg_type == "sensor_msgs/msg/CompressedImage":
-            fmt = getattr(msg, "format", "") or ""
-            data = getattr(msg, "data", b"") or b""
-            if isinstance(data, (bytes, bytearray, memoryview)) and ("jpeg" in fmt.lower() or "jpg" in fmt.lower()):
-                return {
-                    "mimeType": "image/jpeg",
-                    "data": base64.b64encode(bytes(data)).decode("utf-8"),
-                }
-
+            # Always decode bytes via Pillow allow-list; never trust msg.format.
             try:
-                pil_img = PILImage.open(io.BytesIO(bytes(data)))
+                pil_img = open_compressed_image(msg.data)
                 if pil_img.mode not in ("RGB", "RGBA", "L"):
                     pil_img = pil_img.convert("RGB")
             except Exception as e:
@@ -224,7 +457,6 @@ class ROS2Manager:
             off_y = int(fields["y"].offset)
             off_z = int(fields["z"].offset)
 
-            # Check for color fields (rgb packed float, rgba, or separate r/g/b)
             has_rgb_packed = "rgb" in fields
             has_rgba_packed = "rgba" in fields
             has_rgb_separate = all(c in fields for c in ("r", "g", "b"))
@@ -263,7 +495,6 @@ class ROS2Manager:
             has_colors = has_rgb_packed or has_rgba_packed or has_rgb_separate
             unpack = struct.unpack_from
 
-            # First pass: collect positions and intensities
             for i in range(0, n, stride):
                 base = i * step
                 try:
@@ -276,25 +507,21 @@ class ROS2Manager:
                     continue
                 out_pos.extend((float(x), float(y), float(z)))
 
-                # Extract color or intensity
                 if has_colors:
                     try:
                         if off_rgb is not None:
-                            # RGB packed as float (reinterpret as uint32)
                             rgb_float = unpack(endian + "f", data_bytes, base + off_rgb)[0]
                             rgb_int = struct.unpack("I", struct.pack("f", rgb_float))[0]
                             r = ((rgb_int >> 16) & 0xFF) / 255.0
                             g = ((rgb_int >> 8) & 0xFF) / 255.0
                             b = (rgb_int & 0xFF) / 255.0
                         elif off_rgba is not None:
-                            # RGBA packed as float (reinterpret as uint32)
                             rgba_float = unpack(endian + "f", data_bytes, base + off_rgba)[0]
                             rgba_int = struct.unpack("I", struct.pack("f", rgba_float))[0]
                             r = ((rgba_int >> 16) & 0xFF) / 255.0
                             g = ((rgba_int >> 8) & 0xFF) / 255.0
                             b = (rgba_int & 0xFF) / 255.0
                         elif off_r is not None:
-                            # Separate r/g/b fields (usually uint8)
                             r = unpack("B", data_bytes, base + off_r)[0] / 255.0
                             g = unpack("B", data_bytes, base + off_g)[0] / 255.0
                             b = unpack("B", data_bytes, base + off_b)[0] / 255.0
@@ -313,16 +540,13 @@ class ROS2Manager:
                     except Exception:
                         intensities.append(0.0)
 
-            # Convert intensities to colors using a rainbow colormap (like RViz)
             if intensities and not has_colors:
                 min_i = min(intensities) if intensities else 0.0
                 max_i = max(intensities) if intensities else 1.0
                 range_i = max_i - min_i if max_i > min_i else 1.0
 
                 for intensity in intensities:
-                    # Normalize to 0-1
                     t = (intensity - min_i) / range_i
-                    # Rainbow colormap: blue -> cyan -> green -> yellow -> red
                     if t < 0.25:
                         r, g, b = 0.0, t * 4, 1.0
                     elif t < 0.5:
@@ -367,7 +591,6 @@ class ROS2Manager:
             if topic_type != "sensor_msgs/msg/PointCloud2":
                 return {"error": f"Topic '{topic_name}' is '{topic_type}', not a PointCloud2."}
         elif kind == "message":
-            # Allow any topic type for generic message streaming.
             pass
         else:
             return {"error": f"Unknown stream kind: {kind}"}
@@ -384,9 +607,6 @@ class ROS2Manager:
             stream_node = Node(node_name)
         except Exception as e:
             return {"error": f"Failed to create stream node: {e}"}
-        # Some camera publishers (sensor_msgs/Image/CompressedImage) use sensor_data QoS
-        # (best-effort, volatile). In early discovery windows, publisher introspection can
-        # return empty and default QoS may fail to match. Provide an "auto" fallback.
         qos_choice = (qos_preset or "auto").strip().lower()
         if qos_choice == "sensor_data":
             qos = QoSPresetProfiles.SENSOR_DATA.value
@@ -398,8 +618,6 @@ class ROS2Manager:
                 pubs = stream_node.get_publishers_info_by_topic(topic_name)
             except Exception:
                 pubs = []
-            # If discovery hasn't surfaced publishers yet, prefer a RELIABLE default first.
-            # This matches many camera pipelines publishing RELIABLE CompressedImage.
             if not pubs and kind in ("image", "pointcloud"):
                 qos = QoSPresetProfiles.SYSTEM_DEFAULT.value
 
@@ -559,17 +777,7 @@ class ROS2Manager:
         return topics, services
 
     def warm_up_discovery(self) -> dict:
-        """
-        Mitigate DDS discovery timing issues (common in containers) by waiting
-        on the first tool invocation until the ROS graph stabilizes.
-
-        Env vars:
-        - MCP_ROS_DISCOVERY_WARMUP: true/false (default: auto; enabled in containers)
-        - MCP_ROS_DISCOVERY_TIMEOUT_SEC: max wait time (default: 5.0)
-        - MCP_ROS_DISCOVERY_STABLE_SEC: required "no changes" window (default: 1.0)
-        - MCP_ROS_DISCOVERY_POLL_SEC: polling interval (default: 0.1)
-        - MCP_ROS_DISCOVERY_DELAY_SEC: minimum wait before proceeding (default: 0.0)
-        """
+        """Wait on first tool call until the ROS graph stabilizes (auto-enabled in containers)."""
         if self._discovery_warmed_up:
             return {"status": "already_warmed"}
 
@@ -587,7 +795,8 @@ class ROS2Manager:
             timeout_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_TIMEOUT_SEC", 5.0), 0.0)
             stable_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_STABLE_SEC", 1.0), 0.0)
             poll_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_POLL_SEC", 0.1), 0.01)
-            delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", 0.0), 0.0)
+            # Fast DDS repeats discovery announcements every 3 s; wait past one cycle before trusting stability.
+            delay_sec = max(_parse_env_float("MCP_ROS_DISCOVERY_DELAY_SEC", min(3.5, timeout_sec)), 0.0)
 
             max_wait_sec = max(timeout_sec, delay_sec)
             if max_wait_sec <= 0.0 and stable_sec <= 0.0:
@@ -608,15 +817,7 @@ class ROS2Manager:
                 remaining = max_wait_sec - elapsed
                 step = min(poll_sec, remaining)
 
-                # Give rclpy a chance to process graph updates, but avoid busy looping.
-                step_start = time.monotonic()
-                try:
-                    rclpy.spin_once(self.node, timeout_sec=step)
-                except Exception:
-                    pass
-                spun = time.monotonic() - step_start
-                if spun < step:
-                    time.sleep(step - spun)
+                time.sleep(step)  # middleware updates the graph without spinning
 
                 snapshot = self._graph_snapshot()
                 polls += 1
@@ -644,7 +845,7 @@ class ROS2Manager:
 
     def get_qos_profile_for_topic(self, node, topic_name: str):
 
-        qos_profile = QoSPresetProfiles.SYSTEM_DEFAULT.value
+        qos_profile = _fresh_default_qos()
         reliability_reliable_endpoints_count = 0
         durability_transient_local_endpoints_count = 0
 
@@ -659,7 +860,6 @@ class ROS2Manager:
             if info.qos_profile.durability == QoSDurabilityPolicy.TRANSIENT_LOCAL:
                 durability_transient_local_endpoints_count += 1
 
-        # If all endpoints are reliable, ask for reliable
         if reliability_reliable_endpoints_count == publishers_count:
             qos_profile.reliability = QoSReliabilityPolicy.RELIABLE
         else:
@@ -672,7 +872,6 @@ class ROS2Manager:
                 )
             qos_profile.reliability = QoSReliabilityPolicy.BEST_EFFORT
 
-        # If all endpoints are transient_local, ask for transient_local
         if durability_transient_local_endpoints_count == publishers_count:
             qos_profile.durability = QoSDurabilityPolicy.TRANSIENT_LOCAL
         else:
@@ -687,24 +886,20 @@ class ROS2Manager:
 
         return qos_profile
 
+    def _best_effort_subscribers(self, topic_name: str) -> int:
+        infos = self.node.get_subscriptions_info_by_topic(topic_name)
+        return sum(info.qos_profile.reliability == QoSReliabilityPolicy.BEST_EFFORT for info in infos)
+
+    def resolve_service_name(self, service_name: str) -> str:
+        return _resolve(self.node, service_name)
+
     def get_qos_for_publisher_topic(self, node, topic_name: str) -> QoSProfile:
 
-        base = QoSPresetProfiles.SYSTEM_DEFAULT.value
-        qos = QoSProfile(
-            depth=base.depth,
-            reliability=base.reliability,
-            durability=base.durability,
-            history=base.history,
-            deadline=base.deadline,
-            lifespan=base.lifespan,
-            liveliness=base.liveliness,
-            liveliness_lease_duration=base.liveliness_lease_duration,
-            avoid_ros_namespace_conventions=base.avoid_ros_namespace_conventions,
-        )
+        qos = _fresh_default_qos()
 
         subs_info = node.get_subscriptions_info_by_topic(topic_name)
         if not subs_info:
-            return qos  # no subscription -> use default profile
+            return qos
 
         any_reliable = False
         any_transient_local = False
@@ -722,18 +917,14 @@ class ROS2Manager:
 
             if sp.history == QoSHistoryPolicy.KEEP_ALL:
                 any_keep_all = True
-            else:  # KEEP_LAST
+            else:
                 try:
                     max_keep_last_depth = max(max_keep_last_depth, int(sp.depth))
                 except Exception:
-                    # Ignore errors converting depth to int; fallback to default depth if conversion fails.
                     pass
 
-        # Reliability
         qos.reliability = QoSReliabilityPolicy.RELIABLE if any_reliable else QoSReliabilityPolicy.BEST_EFFORT
-        # Durability
         qos.durability = QoSDurabilityPolicy.TRANSIENT_LOCAL if any_transient_local else QoSDurabilityPolicy.VOLATILE
-        # History/depth
         if any_keep_all:
             qos.history = QoSHistoryPolicy.KEEP_ALL
         else:
@@ -798,7 +989,6 @@ class ROS2Manager:
         result = []
         for pkg_name, iface_list in interfaces.items():
             for iface in iface_list:
-                # iface like "msg/String" or "srv/SetBool"
                 result.append(f"{pkg_name}/{iface}")
 
         return result
@@ -835,7 +1025,13 @@ class ROS2Manager:
         except Exception as e:
             return {"error": f"Failed to load {ros_type}: {str(e)}"}
 
-    def call_service(self, service_name: str, service_type: str, fields: dict) -> dict:
+    def call_service(
+        self, service_name: str, service_type: str, fields: dict, timeout_sec: float | None = None
+    ) -> dict:
+        if timeout_sec is None:
+            timeout_sec = SERVICE_CALL_TIMEOUT_SEC
+        if not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
         try:
             parts = service_type.split("/")
             if len(parts) == 2:
@@ -846,20 +1042,30 @@ class ROS2Manager:
                 return {"error": f"Invalid service type format: {service_type}"}
             module = importlib.import_module(f"{pkg}.srv")
             srv_class = getattr(module, srv)
-            client = self.node.create_client(srv_class, service_name)
+            _load_type_support(srv_class)
 
-            if not client.wait_for_service(timeout_sec=3.0):
-                return {"error": f"Service '{service_name}' not available (timed out)."}
+            with _private_node(self.node) as (node, executor):
+                client = node.create_client(srv_class, _resolve(self.node, service_name))
 
-            request = srv_class.Request()
-            set_message_fields(request, fields)
+                if not client.wait_for_service(timeout_sec=3.0):
+                    return {"error": f"Service '{service_name}' not available (timed out)."}
 
-            future = client.call_async(request)
-            rclpy.spin_until_future_complete(self.node, future)
-            if future.result() is not None:
-                return {"result": str(future.result())}
-            else:
-                return {"error": "Service call failed."}
+                request = srv_class.Request()
+                set_message_fields(request, fields)
+
+                future = client.call_async(request)
+                executor.spin_until_future_complete(future, timeout_sec=_clamp_timeout(timeout_sec))
+                if not future.done():
+                    return {
+                        "error": (
+                            f"Service '{service_name}' call timed out: no reply within {timeout_sec:g} s. "
+                            "The server may still carry the request out."
+                        )
+                    }
+                if future.result() is not None:
+                    return {"result": str(future.result())}
+                else:
+                    return {"error": "Service call failed."}
         except Exception as e:
             return {"error": str(e)}
 
@@ -956,9 +1162,6 @@ class _MCPStreamSession:
         duration: float | None = None,
         message_limit: int | None = None,
     ) -> dict:
-        import time
-        from rclpy.task import Future
-
         available_topics = self.node.get_topic_names_and_types()
         topic_map = {name: types for name, types in available_topics}
         if topic_name not in topic_map:
@@ -972,11 +1175,11 @@ class _MCPStreamSession:
 
         msg_type = types[0]
 
-        # Fallback to avoid infinite wait
+        if duration is not None and (error := _duration_error("duration", duration)):
+            return {"error": error}
         if not duration and not message_limit:
-            duration = SUBCRIPTION_DURATION_TIME  # default duration in seconds
+            duration = SUBCRIPTION_DURATION_TIME
 
-        # Dynamically load message class
         parts = msg_type.split("/")
         if len(parts) == 3:
             pkg, _, msg = parts
@@ -991,115 +1194,37 @@ class _MCPStreamSession:
         except Exception as e:
             return {"error": f"Failed to import message type: {str(e)}"}
 
-        tmp_node = Node("mcp_subscribe_tmp")
-        received = []
-        done_future = Future()
-        
-        qos = self.get_qos_profile_for_topic(tmp_node, topic_name)
+        with ExitStack() as cleanup:
+            tmp_node = Node("mcp_subscribe_tmp")
+            cleanup.callback(tmp_node.destroy_node)
+            executor = SingleThreadedExecutor(context=tmp_node.context)
+            cleanup.callback(executor.shutdown)
+            executor.add_node(tmp_node)
+            cleanup.callback(executor.remove_node, tmp_node)
 
-        def callback(msg):
-            received.append(msg)
-            if message_limit and len(received) >= message_limit:
-                done_future.set_result(True)
+            start = time.monotonic()
+            receiver = TopicReceiver(
+                self.get_qos_profile_for_topic, tmp_node, msg_class, topic_name, duration, message_limit
+            )
+            receive_topics(executor, [receiver])
 
-        tmp_node.create_subscription(msg_class, topic_name, callback, qos)
-        executor = SingleThreadedExecutor(context=tmp_node.context)
-        executor.add_node(tmp_node)
-
-        start = time.time()
-        try:
-            while rclpy.ok() and not done_future.done():
-                executor.spin_once(timeout_sec=0.1)
-                if duration and (time.time() - start) >= duration:
-                    break
-        finally:
-            executor.remove_node(tmp_node)
-            executor.shutdown()
-            tmp_node.destroy_node()
-
-        elapsed = time.time() - start
-
-        if msg_type == "sensor_msgs/msg/Image":
-            images = []
-            for ros_msg in received:
-                if ros_msg.encoding not in ("rgb8", "bgr8", "rgba8"):
-                    images.append({"error": f"Unsupported encoding: {ros_msg.encoding}"})
-                    continue
-
-                try:
-                    if ros_msg.encoding == "rgba8":
-                        img_array = np.frombuffer(ros_msg.data, dtype=np.uint8).reshape(
-                            (ros_msg.height, ros_msg.width, 4)
-                        )
-                        pil_img = PILImage.fromarray(img_array, mode="RGBA")
-                    else:
-                        img_array = np.frombuffer(ros_msg.data, dtype=np.uint8).reshape(
-                            (ros_msg.height, ros_msg.width, 3)
-                        )
-                        if ros_msg.encoding == "bgr8":
-                            img_array = img_array[..., ::-1]  # Convert BGR to RGB
-                        pil_img = PILImage.fromarray(img_array, mode="RGB")
-
-                    buffer = io.BytesIO()
-                    pil_img.save(buffer, format="PNG")
-                    image_bytes = buffer.getvalue()
-
-                    images.append({
-                        "type": "image",
-                        "data": base64.b64encode(image_bytes).decode("utf-8"),
-                        "mimeType": "image/png"
-                    })
-                except Exception as e:
-                        images.append({"error": f"Failed to process image: {str(e)}"})
-        
-            return {
-                "messages": images,
+            received = receiver.received
+            result = {
                 "count": len(received),
-                "duration": round(elapsed, 2),
+                "duration": round(time.monotonic() - start, 2),
+                **receiver.discovery_info(),
             }
-        elif msg_type == "sensor_msgs/msg/CompressedImage":
-            images = []
-            for ros_msg in received:
-                try:
-                    pil_img = PILImage.open(io.BytesIO(ros_msg.data))
-                    if pil_img.mode not in ("RGB", "RGBA"):
-                        pil_img = pil_img.convert("RGB")
 
-                    buffer = io.BytesIO()
-                    pil_img.save(buffer, format="PNG")
-                    image_bytes = buffer.getvalue()
-
-                    images.append(
-                        {
-                            "type": "image",
-                            "data": base64.b64encode(image_bytes).decode("utf-8"),
-                            "mimeType": "image/png",
-                        }
-                    )
-                except Exception as e:
-                    images.append(
-                        {"error": f"Failed to process compressed image: {str(e)}"}
-                    )
-            return {
-                "messages": images,
-                "count": len(received),
-                "duration": round(elapsed, 2),
-            }
+        if msg_type in IMAGE_MSG_TYPES:
+            result["messages"] = decode_image_messages(msg_type, received)
         else:
-            return {
-                "messages": [self.serialize_msg(msg) for msg in received],
-                "count": len(received),
-                "duration": round(elapsed, 2),
-            }
+            result["messages"] = [self.serialize_msg(msg) for msg in received]
+        return result
 
     def call_get_messages_service_any(self, params: dict) -> dict:
         service_type = get_service("lora_msgs/srv/GetMessages")
         if not service_type:
             raise ImportError("Service type not found for 'GetMessages'")
-
-        client = self.node.create_client(service_type, "/get_messages")
-        if not client.wait_for_service(timeout_sec=3.0):
-            return {"error": "Service '/get_messages' not available (timeout)."}
 
         request = service_type.Request()
         request.topic_name = params.get("topic_name")
@@ -1120,7 +1245,13 @@ class _MCPStreamSession:
         if params.get("time_end"):
             request.time_end = parse_iso8601_to_fulldatetime(params["time_end"])
 
-        response = client.call(request, timeout_sec=5.0)
+        with _private_node(self.node) as (node, executor):
+            client = node.create_client(service_type, _resolve(self.node, "/get_messages"))
+            if not client.wait_for_service(timeout_sec=3.0):
+                return {"error": "Service '/get_messages' not available (timeout)."}
+            future = client.call_async(request)
+            executor.spin_until_future_complete(future, timeout_sec=5.0)
+            response = future.result() if future.done() else None
         if response is None:
             return {"error": "Service call timed out"}
 
@@ -1166,25 +1297,22 @@ class _MCPStreamSession:
         except Exception as e:
             return {"error": f"Deserialization error: {e}"}
 
-    def publish_to_topic(
-        self, 
-        topic_name: str, 
-        message_type: str, 
+    async def publish_to_topic(
+        self,
+        topic_name: str,
+        message_type: str,
         data: dict,
         frequency: float | None = None,
         duration: float | None = None
     ) -> dict:
-        # Validate topic_name
         if not isinstance(topic_name, str) or not topic_name.strip():
             return {"error": "Invalid topic name. It must be a non-empty string."}
 
-        # Validate message_type
         if not isinstance(message_type, str) or "/" not in message_type:
             return {
                 "error": "Invalid message type. It must be a valid ROS2 message type string."
             }
 
-        # Validate data
         if not isinstance(data, dict):
             return {"error": "Invalid data. It must be a dictionary."}
 
@@ -1201,48 +1329,101 @@ class _MCPStreamSession:
             msg_class = getattr(module, msg)
         except Exception as e:
             return {"error": f"Failed to load message type: {str(e)}"}
-        
-        tmp_node = Node("mcp_publish_tmp")
-        try:
-            qos = self.get_qos_for_publisher_topic(tmp_node, topic_name)
-        finally:
-            tmp_node.destroy_node()
 
+        timed_publish = frequency is not None and duration is not None
+        if timed_publish:
+            timing_error = validate_timed_publish_args(frequency, duration)
+            if timing_error:
+                return {"error": timing_error}
+
+        # Reuse server node: creating a temporary node here blocks the event loop.
+        qos = self.get_qos_for_publisher_topic(self.node, topic_name)
+
+        pub = None
         try:
             pub = self.node.create_publisher(msg_class, topic_name, qos)
             msg_instance = msg_class()
             set_message_fields(msg_instance, data)
-            
-            # If frequency and duration are provided, publish repeatedly
-            if frequency is not None and duration is not None:
-                if frequency <= 0:
-                    return {"error": "Frequency must be greater than 0."}
-                if duration <= 0:
-                    return {"error": "Duration must be greater than 0."}
-                
-                interval = 1.0 / frequency
-                end_time = time.time() + duration
-                published_count = 0
-                
-                while time.time() < end_time and self.node.context.ok():
-                    pub.publish(msg_instance)
-                    published_count += 1
-                    time.sleep(interval)
-                
-                return {
+
+            topic_key = self._timed_publish_registry.key_for(self.node, topic_name)
+
+            if timed_publish:
+                outcome = await run_registered_timed_publish(
+                    self._timed_publish_registry,
+                    topic_key,
+                    lambda: pub.publish(msg_instance),
+                    frequency=frequency,
+                    duration=duration,
+                    context_ok=self.node.context.ok,
+                )
+                result = {
                     "status": "published",
                     "data": data,
-                    "published_count": published_count,
+                    "published_count": outcome["published_count"],
                     "frequency": frequency,
-                    "duration": duration
+                    "duration": duration,
+                    "elapsed_sec": outcome["elapsed_sec"],
                 }
+                if outcome["stopped_by"]:
+                    result["status"] = "stopped"
+                    result["stopped_by"] = outcome["stopped_by"]
+                return result
             else:
-                # Single publish (original behavior)
-                pub.publish(msg_instance)
-                return {"status": "published", "data": data}
-                
-        except Exception as e:
+                # No await between stopping the loop and publishing so a stop is always last.
+                best_effort = self._best_effort_subscribers(topic_name)
+                if best_effort:
+                    await self._timed_publish_registry.send_after(
+                        topic_key, BEST_EFFORT_PAUSE_SEC, lambda: pub.publish(msg_instance)
+                    )
+                else:
+                    self._timed_publish_registry.cancel(topic_key, STOPPED_BY_NEWER_PUBLISH)
+                    pub.publish(msg_instance)
+                subscribers = int(pub.get_subscription_count())
+                if best_effort:
+                    await asyncio.sleep(BEST_EFFORT_PAUSE_SEC)
+
+                # Wait for reliable acks before finally destroys pub and drops the message.
+                acknowledged = await _wait_for_acknowledgment(pub)
+                result = {
+                    "status": "published",
+                    "data": data,
+                    "acknowledged": acknowledged,
+                    "subscribers": subscribers,
+                }
+                if not acknowledged:
+                    result["warning"] = (
+                        "The message was published, but not every reliable subscriber "
+                        f"acknowledged it within {PUBLISH_ACK_TIMEOUT_SEC:g} s."
+                    )
+                if best_effort:
+                    result["note"] = (
+                        f"{best_effort} subscriber(s) use best-effort QoS and cannot confirm that they got the "
+                        "message. For a stop, publish it with frequency and duration."
+                    )
+                return result
+
+        except Exception:
             return {"error": "Failed to publish message due to an internal error."}
+        finally:
+            if pub is not None:
+                try:
+                    self.node.destroy_publisher(pub)
+                except Exception:
+                    pass
+
+    def cancel_timed_publish(self, topic_name: str) -> dict:
+        """Stop an active timed publish on topic_name (event-loop thread only)."""
+        try:
+            topic_key = self._timed_publish_registry.key_for(self.node, topic_name)
+        except Exception:
+            was_active = False
+        else:
+            was_active = self._timed_publish_registry.cancel(topic_key)
+        return {
+            "status": "cancel_requested" if was_active else "no_active_timed_publish",
+            "topic": topic_name,
+            "was_active": was_active,
+        }
 
     def shutdown(self):
         try:
@@ -1259,6 +1440,10 @@ class _MCPStreamSession:
         wait_for_result: bool = False,
         timeout_sec: float = 60.0,
     ) -> dict:
+        goal_id = None  # set before send_goal_async so timeout/error responses can name it
+        accepted = None
+        if wait_for_result and not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1274,115 +1459,146 @@ class _MCPStreamSession:
 
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
+            _load_type_support(action_cls)
 
-            client = ActionClient(self.node, action_cls, action_name)
+            with _private_node(self.node) as (node, executor), _action_client(
+                node, action_cls, _resolve(self.node, action_name)
+            ) as client:
+                if not client.wait_for_server(timeout_sec=3.0):
+                    return {
+                        "error": f"Action server '{action_name}' not available (timed out)."
+                    }
 
-            if not client.wait_for_server(timeout_sec=3.0):
-                return {
-                    "error": f"Action server '{action_name}' not available (timed out)."
+                goal_msg = action_cls.Goal()
+                set_message_fields(goal_msg, goal_fields)
+
+                goal_uuid = uuid.uuid4()
+                goal_id = goal_uuid.hex
+                send_future = client.send_goal_async(goal_msg, goal_uuid=UUID(uuid=list(goal_uuid.bytes)))
+                executor.spin_until_future_complete(send_future, timeout_sec=GOAL_RESPONSE_TIMEOUT_SEC)
+                if not send_future.done():
+                    return self._sent_goal_error(
+                        action_name,
+                        f"Goal request to action server '{action_name}' timed out: no answer within "
+                        f"{GOAL_RESPONSE_TIMEOUT_SEC:g} s.",
+                        goal_id,
+                        accepted,
+                        wait_for_result,
+                    )
+
+                goal_handle = send_future.result()
+                if goal_handle is None:
+                    return self._sent_goal_error(
+                        action_name,
+                        "Failed to send goal (no goal handle returned).",
+                        goal_id,
+                        accepted,
+                        wait_for_result,
+                    )
+
+                accepted = bool(goal_handle.accepted)
+
+                send_goal_stamp = None
+                try:
+                    stamp = getattr(send_future.result(), "stamp", None)
+                    if stamp is not None:
+                        send_goal_stamp = {
+                            "sec": int(getattr(stamp, "sec", 0)),
+                            "nanosec": int(getattr(stamp, "nanosec", 0)),
+                        }
+                except Exception:
+                    pass
+
+                response = {
+                    "accepted": accepted,
+                    "goal_id": goal_uuid.hex,
+                    "send_goal_stamp": send_goal_stamp,
+                    "waited": False,
+                    "result_timeout_sec": None,
+                    "status_code": None,
+                    "status": None,
+                    "result": None,
                 }
 
-            goal_msg = action_cls.Goal()
-            set_message_fields(goal_msg, goal_fields)
+                if not wait_for_result:
+                    if not accepted:
+                        response["status_code"] = -1
+                        response["status"] = GOAL_STATUS[-1]
+                    else:
+                        response["status_code"] = 1
+                        response["status"] = GOAL_STATUS[1]
+                    return response
 
-            send_future = client.send_goal_async(goal_msg)
-            rclpy.spin_until_future_complete(self.node, send_future)
-
-            goal_handle = send_future.result()
-            if goal_handle is None:
-                return {"error": "Failed to send goal (no goal handle returned)."}
-
-            accepted = bool(goal_handle.accepted)
-
-            goal_id_hex = None
-            try:
-                uuid_bytes = getattr(
-                    getattr(goal_handle, "goal_id", None), "uuid", None
-                )
-                if uuid_bytes:
-                    goal_id_hex = "".join(f"{b:02x}" for b in uuid_bytes)
-            except Exception:
-                # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                pass
-
-            send_goal_stamp = None
-            try:
-                stamp = getattr(send_future.result(), "stamp", None)
-                if stamp is not None:
-                    send_goal_stamp = {
-                        "sec": int(getattr(stamp, "sec", 0)),
-                        "nanosec": int(getattr(stamp, "nanosec", 0)),
-                    }
-            except Exception:
-                # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                pass
-
-            response = {
-                "accepted": accepted,
-                "goal_id": goal_id_hex,
-                "send_goal_stamp": send_goal_stamp,
-                "waited": False,
-                "result_timeout_sec": None,
-                "status_code": None,
-                "status": None,
-                "result": None,
-            }
-
-            if not wait_for_result:
                 if not accepted:
                     response["status_code"] = -1
                     response["status"] = GOAL_STATUS[-1]
-                else:
-                    response["status_code"] = 1
-                    response["status"] = GOAL_STATUS[1]
-                return response
+                    return response
 
-            if not accepted:
-                response["status_code"] = -1
-                response["status"] = GOAL_STATUS[-1]
-                return response
+                response["waited"] = True
+                response["result_timeout_sec"] = float(timeout_sec)
 
-            response["waited"] = True
-            response["result_timeout_sec"] = float(timeout_sec)
+                result_future = goal_handle.get_result_async()
+                executor.spin_until_future_complete(result_future, timeout_sec=_clamp_timeout(timeout_sec))
 
-            result_future = goal_handle.get_result_async()
-            rclpy.spin_until_future_complete(
-                self.node, result_future, timeout_sec=timeout_sec
-            )
+                if not result_future.done():
+                    response["status_code"] = 0
+                    response["status"] = "TIMEOUT"
+                    response["cancel_confirmed"] = self._cancel_sent_goal(action_name, goal_id)
+                    if not response["cancel_confirmed"]:
+                        response["warning"] = (
+                            "The cancel was not confirmed: the goal may still be running. "
+                            f"Cancel it with goal_id {goal_id}."
+                        )
+                    return response
 
-            if not result_future.done():
-                try:
-                    cancel_future = goal_handle.cancel_goal_async()
-                    rclpy.spin_until_future_complete(
-                        self.node, cancel_future, timeout_sec=3.0
+                result_msg = result_future.result()
+                if result_msg is None:
+                    return self._sent_goal_error(
+                        action_name, "The action server sent no result.", goal_id, accepted, wait_for_result
                     )
-                except Exception:
-                    # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                    pass
-                response["status_code"] = 0
-                response["status"] = "TIMEOUT"
+                status_code = int(getattr(result_msg, "status", 0))
+                status_text = GOAL_STATUS.get(status_code, str(status_code))
+
+                result_payload = getattr(result_msg, "result", None)
+                if result_payload is not None:
+                    try:
+                        result_dict = message_to_ordereddict(result_payload)
+                    except Exception:
+                        result_dict = {"repr": repr(result_payload)}
+                else:
+                    result_dict = None
+
+                response["status_code"] = status_code
+                response["status"] = status_text
+                response["result"] = result_dict
                 return response
-
-            result_msg = result_future.result()
-            status_code = int(getattr(result_msg, "status", 0))
-            status_text = GOAL_STATUS.get(status_code, str(status_code))
-
-            result_payload = getattr(result_msg, "result", None)
-            if result_payload is not None:
-                try:
-                    result_dict = message_to_ordereddict(result_payload)
-                except Exception:
-                    result_dict = {"repr": repr(result_payload)}
-            else:
-                result_dict = None
-
-            response["status_code"] = status_code
-            response["status"] = status_text
-            response["result"] = result_dict
-            return response
 
         except Exception as e:
-            return {"error": str(e)}
+            if goal_id is None:
+                return {"error": str(e)}
+            return self._sent_goal_error(action_name, str(e), goal_id, accepted, wait_for_result)
+
+    def _cancel_sent_goal(self, action_name: str, goal_id: str) -> bool:
+        out = self.cancel_action_goal(self.node, action_name, goal_id)
+        canceling = [goal.get("goal_id") for goal in out.get("goals_canceling", [])]
+        return out.get("return_code") == 0 and goal_id in canceling
+
+    def _sent_goal_error(
+        self, action_name: str, reason: str, goal_id: str, accepted: bool | None, cancel: bool
+    ) -> dict:
+        out = {"goal_id": goal_id}
+        if accepted:
+            out["accepted"] = True
+        text = f"{reason.rstrip('.')}. The goal request was sent, so the goal may be running."
+        if cancel:
+            out["cancel_confirmed"] = self._cancel_sent_goal(action_name, goal_id)
+            if out["cancel_confirmed"]:
+                text += f" The action server accepted a cancel for goal_id {goal_id}."
+            else:
+                text += f" A cancel was not confirmed: cancel it with goal_id {goal_id}."
+        else:
+            text += f" Cancel it with goal_id {goal_id}."
+        return {"error": text, **out}
 
     def _hex_to_uuid_bytes(self, hex_str: str) -> list[int]:
         hex_clean = hex_str.replace("-", "").strip().lower()
@@ -1401,31 +1617,43 @@ class _MCPStreamSession:
         stamp_nanosec: int = 0,
         wait_timeout_sec: float = 3.0,
     ) -> dict:
+        """``node`` provides context/namespace only; the call runs on a private node."""
+        if not _is_positive_finite(wait_timeout_sec):
+            return {"error": f"wait_timeout_sec must be a positive finite number, got {wait_timeout_sec!r}."}
         try:
             srv_mod = importlib.import_module("action_msgs.srv")
             CancelGoal = getattr(srv_mod, "CancelGoal")
+            _load_type_support(CancelGoal)
 
-            service_name = action_name.rstrip("/") + "/_action/cancel_goal"
-            client = node.create_client(CancelGoal, service_name)
-            if not client.wait_for_service(timeout_sec=wait_timeout_sec):
-                return {"error": f"Service '{service_name}' not available (timed out)."}
+            with _private_node(node) as (call_node, executor):
+                service_name = _action_entity(node, action_name, "cancel_goal")
+                client = call_node.create_client(CancelGoal, service_name)
+                if not client.wait_for_service(timeout_sec=wait_timeout_sec):
+                    return {"error": f"Service '{service_name}' not available (timed out)."}
 
-            req = CancelGoal.Request()
-            if cancel_all:
-                req.goal_info.goal_id.uuid = [0] * 16
-            else:
-                if not goal_id_hex:
-                    return {"error": "goal_id is required unless cancel_all=True"}
-                req.goal_info.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
+                req = CancelGoal.Request()
+                if cancel_all:
+                    req.goal_info.goal_id.uuid = [0] * 16
+                else:
+                    if not goal_id_hex:
+                        return {"error": "goal_id is required unless cancel_all=True"}
+                    req.goal_info.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
 
-            req.goal_info.stamp.sec = int(stamp_sec)
-            req.goal_info.stamp.nanosec = int(stamp_nanosec)
+                req.goal_info.stamp.sec = int(stamp_sec)
+                req.goal_info.stamp.nanosec = int(stamp_nanosec)
 
-            future = client.call_async(req)
-            rclpy.spin_until_future_complete(node, future, timeout_sec=wait_timeout_sec)
-            resp = future.result()
+                future = client.call_async(req)
+                executor.spin_until_future_complete(future, timeout_sec=_clamp_timeout(wait_timeout_sec))
+                if not future.done():
+                    return {
+                        "error": (
+                            f"CancelGoal on '{service_name}' timed out after {wait_timeout_sec:g} s: the "
+                            "cancel is not confirmed. The goal may still be cancelled later, or keep running."
+                        )
+                    }
+                resp = future.result()
             if resp is None:
-                return {"error": "CancelGoal call failed or timed out."}
+                return {"error": "CancelGoal call failed: the cancel is not confirmed."}
 
             out = {
                 "service": service_name,
@@ -1482,6 +1710,10 @@ class _MCPStreamSession:
         timeout_sec: float | None = 60.0,
         wait_for_service_sec: float = 3.0,
     ) -> dict:
+        if timeout_sec is not None and not _is_positive_finite(timeout_sec):
+            return {"error": f"timeout_sec must be a positive finite number, got {timeout_sec!r}."}
+        if not _is_positive_finite(wait_for_service_sec):
+            return {"error": f"wait_for_service_sec must be a positive finite number, got {wait_for_service_sec!r}."}
         try:
             parts = action_type.split("/")
             if len(parts) == 3:
@@ -1501,23 +1733,22 @@ class _MCPStreamSession:
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
 
-            service_name = action_name.rstrip("/") + "/_action/get_result"
-            GetResult = action_cls.GetResult
-            client = self.node.create_client(GetResult, service_name)
-            if not client.wait_for_service(timeout_sec=wait_for_service_sec):
-                return {"error": f"Service '{service_name}' not available (timed out)."}
+            _load_type_support(action_cls)
+            GetResult = action_cls.Impl.GetResultService
+            with _private_node(self.node) as (node, executor):
+                service_name = _action_entity(self.node, action_name, "get_result")
+                client = node.create_client(GetResult, service_name)
+                if not client.wait_for_service(timeout_sec=wait_for_service_sec):
+                    return {"error": f"Service '{service_name}' not available (timed out)."}
 
-            req = GetResult.Request()
-            try:
-                req.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
-            except Exception as e:
-                return {"error": f"Invalid goal_id_hex: {e}"}
+                req = GetResult.Request()
+                try:
+                    req.goal_id.uuid = self._hex_to_uuid_bytes(goal_id_hex)
+                except Exception as e:
+                    return {"error": f"Invalid goal_id_hex: {e}"}
 
-            future = client.call_async(req)
-            if timeout_sec is None:
-                rclpy.spin_until_future_complete(self.node, future)
-            else:
-                rclpy.spin_until_future_complete(self.node, future, timeout_sec=timeout_sec)
+                future = client.call_async(req)
+                executor.spin_until_future_complete(future, timeout_sec=_clamp_timeout(timeout_sec))
 
             if not future.done():
                 return {
@@ -1566,7 +1797,8 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
-        sub = None
+        if error := _duration_error("duration_sec", duration_sec):
+            return {"error": error}
         try:
             parts = (action_type or "").split("/")
             if len(parts) == 3:
@@ -1580,12 +1812,12 @@ class _MCPStreamSession:
 
             module = importlib.import_module(f"{pkg}.action")
             action_cls = getattr(module, action)
+            _load_type_support(action_cls)
             FeedbackMessage = action_cls.Impl.FeedbackMessage
 
             action_name = (action_name or "").strip()
             if not action_name:
                 return {"error": "action_name is required"}
-            topic = action_name.rstrip("/") + "/_action/feedback"
 
             if goal_id_hex:
                 goal_id_hex = goal_id_hex.replace("-", "").strip().lower()
@@ -1593,15 +1825,12 @@ class _MCPStreamSession:
                     return {"error": "goal_id_hex must be 32 hex chars (no dashes)"}
 
             out = {
-                "topic": topic,
+                "topic": None,
                 "action_type": action_type,
                 "goal_id_filter": goal_id_hex,
                 "duration_sec": float(duration_sec),
                 "messages": [],
             }
-
-            tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
 
             def _cb(msg):
                 try:
@@ -1619,7 +1848,7 @@ class _MCPStreamSession:
                     except Exception:
                         fb_dict = {"repr": repr(fb)}
 
-                    now = self.node.get_clock().now().to_msg()
+                    now = node.get_clock().now().to_msg()
                     out["messages"].append(
                         {
                             "goal_id": gid_hex,
@@ -1630,33 +1859,19 @@ class _MCPStreamSession:
                 except Exception as e:
                     out.setdefault("warn", []).append(str(e))
 
-            if not hasattr(self, "_tmp_subs"):
-                self._tmp_subs = []
-            sub = self.node.create_subscription(FeedbackMessage, topic, _cb, qos)
-            self._tmp_subs.append(sub)
+            with _private_node(self.node) as (node, executor):
+                topic = out["topic"] = _action_entity(self.node, action_name, "feedback")
+                qos = self.get_qos_profile_for_topic(node, topic)
+                node.create_subscription(FeedbackMessage, topic, _cb, qos)
 
-            end_time = self.node.get_clock().now().nanoseconds + int(duration_sec * 1e9)
-            while self.node.get_clock().now().nanoseconds < end_time:
-                if len(out["messages"]) >= max_messages:
-                    break
-                rclpy.spin_once(self.node, timeout_sec=0.1)
+                end_time = time.monotonic() + duration_sec
+                while time.monotonic() < end_time and len(out["messages"]) < max_messages:
+                    executor.spin_once(timeout_sec=0.1)
 
             return out
 
         except Exception as e:
             return {"error": str(e)}
-
-        finally:
-            try:
-                if sub is not None:
-                    self.node.destroy_subscription(sub)
-            finally:
-                try:
-                    if sub is not None and hasattr(self, "_tmp_subs"):
-                        self._tmp_subs = [s for s in self._tmp_subs if s is not sub]
-                except Exception:
-                    # Ignore errors extracting goal_id; goal_id_hex will remain None if extraction fails.
-                    pass
 
     def action_subscribe_status(
         self,
@@ -1664,22 +1879,20 @@ class _MCPStreamSession:
         duration_sec: float = 5.0,
         max_messages: int = 100,
     ) -> dict:
+        if error := _duration_error("duration_sec", duration_sec):
+            return {"error": error}
         try:
             from action_msgs.msg import GoalStatusArray
 
             action_name = (action_name or "").strip()
             if not action_name:
                 return {"error": "action_name is required"}
-            topic = action_name.rstrip("/") + "/_action/status"
 
             out = {
-                "topic": topic,
+                "topic": None,
                 "duration_sec": float(duration_sec),
                 "frames": [],
             }
-
-            tmp_node = Node("mcp_subscribe_tmp")
-            qos = self.get_qos_profile_for_topic(tmp_node, topic)
 
             def _cb(msg: "GoalStatusArray"):
                 try:
@@ -1722,44 +1935,33 @@ class _MCPStreamSession:
                 except Exception as e:
                     out.setdefault("warn", []).append(str(e))
 
-            if not hasattr(self, "_tmp_subs"):
-                self._tmp_subs = []
-            sub = self.node.create_subscription(GoalStatusArray, topic, _cb, qos)
-            self._tmp_subs.append(sub)
+            with _private_node(self.node) as (node, executor):
+                topic = out["topic"] = _action_entity(self.node, action_name, "status")
+                qos = self.get_qos_profile_for_topic(node, topic)
+                node.create_subscription(GoalStatusArray, topic, _cb, qos)
 
-            end_time = self.node.get_clock().now().nanoseconds + int(duration_sec * 1e9)
-            while self.node.get_clock().now().nanoseconds < end_time:
-                if len(out["frames"]) >= max_messages:
-                    break
-                rclpy.spin_once(self.node, timeout_sec=0.1)
+                end_time = time.monotonic() + duration_sec
+                while time.monotonic() < end_time and len(out["frames"]) < max_messages:
+                    executor.spin_once(timeout_sec=0.1)
 
             return out
 
         except Exception as e:
             return {"error": str(e)}
 
-        finally:
-            try:
-                if sub is not None:
-                    self.node.destroy_subscription(sub)
-            finally:
-                try:
-                    if sub is not None and hasattr(self, "_tmp_subs"):
-                        self._tmp_subs = [s for s in self._tmp_subs if s is not sub]
-                except Exception:
-                    pass
 
-
-# Backward-compatibility: during incremental edits, some ROS2Manager methods may
-# temporarily live on _MCPStreamSession. Expose them on ROS2Manager so existing
-# tools keep working.
+# Expose methods defined on _MCPStreamSession onto ROS2Manager.
 for _name in (
     "serialize_msg",
     "subscribe_topic",
     "call_get_messages_service_any",
     "publish_to_topic",
+    "cancel_timed_publish",
     "shutdown",
     "send_action_goal",
+    "_hex_to_uuid_bytes",
+    "_cancel_sent_goal",
+    "_sent_goal_error",
     "cancel_action_goal",
     "action_request_result",
     "action_subscribe_feedback",

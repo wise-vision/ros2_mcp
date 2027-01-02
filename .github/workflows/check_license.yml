@@ -7,16 +7,17 @@ on:
       - main
       - 'stabilization/**'
 
+permissions:
+  contents: read
+
 jobs:
   check-license:
     runs-on: ubuntu-latest
     steps:
-    - uses: actions/checkout@v5
-    - name: LICENSE Existence Checker
-      uses: Gary-H9/license-existence-checker@v1.1.4
-    - name: Setup Deno
-      uses: denoland/setup-deno@v1
-      with:
-        deno-version: v1.x
-    - name: Run license checker
-      run: deno run --allow-read jsr:@kt3k/license-checker@3.3.1/main
+      - uses: actions/checkout@v5
+      - name: Every source file has the licence header
+        run: |
+          for line in 'Copyright \(C\) 20[0-9]{2} wisevision' 'SPDX-License-Identifier: MPL-2.0'; do
+            missing=$(git ls-files '*.py' '*.sh' '*.ts' '*.tsx' '*.mjs' | xargs grep -LE "$line" || true)
+            [ -z "$missing" ] || { echo "::error::no '$line' in: $missing"; exit 1; }
+          done

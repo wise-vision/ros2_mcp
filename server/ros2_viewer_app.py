@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -13,17 +13,25 @@ from copy import deepcopy
 from importlib import resources
 import json
 import logging
+import weakref
 
-_LAST_VIEWER_CONFIG: dict | None = None
+from mcp.server.lowlevel.server import request_ctx
+
+
+class _NoSession:
+    """Sentinel key outside an MCP request (WeakKeyDictionary rejects plain object())."""
+
+
+_NO_SESSION = _NoSession()
+
+# Per-session viewer config; weak keys drop closed sessions and prevent cross-session leaks.
+_VIEWER_CONFIGS: "weakref.WeakKeyDictionary[object, dict]" = weakref.WeakKeyDictionary()
+
+# Escape characters that could break out of inline <script> (json.dumps escapes U+2028/U+2029).
+_SCRIPT_SAFE = str.maketrans({"<": "\\u003c", ">": "\\u003e", "&": "\\u0026"})
 
 
 def _read_viewer_html() -> str:
-    """
-    Load the Viewer App HTML from a packaged resource.
-
-    The UI is built by esbuild (npm run build) which bundles src/*.tsx
-    into index.html. The MCP tool returns it as a single embedded HTML resource.
-    """
     base = resources.files("server").joinpath("ui", "ros2_viewer_app")
     try:
         return base.joinpath("index.html").read_text(encoding="utf-8")
@@ -50,34 +58,40 @@ def _read_viewer_html() -> str:
         return template.replace("/*__APP_JS__*/", fallback_script)
 
 
-def _set_last_viewer_config(config: dict | None) -> None:
-    global _LAST_VIEWER_CONFIG
-    _LAST_VIEWER_CONFIG = deepcopy(config) if config else None
+def _session_key() -> object:
+    try:
+        return request_ctx.get().session
+    except LookupError:
+        return _NO_SESSION
 
 
 def get_last_viewer_config() -> dict | None:
-    return deepcopy(_LAST_VIEWER_CONFIG) if _LAST_VIEWER_CONFIG else None
+    config = _VIEWER_CONFIGS.get(_session_key())
+    return deepcopy(config) if config else None
 
 
-def get_viewer_html(config: dict | None = None) -> str:
-    if config:
-        _set_last_viewer_config(config)
-    html = _read_viewer_html()
-    if not config:
-        return html
+def _render_viewer_html(config: dict) -> str | None:
     try:
-        payload = json.dumps(config, separators=(",", ":"))
+        payload = json.dumps(config, separators=(",", ":")).translate(_SCRIPT_SAFE)
     except TypeError:
-        return html
+        return None
+    html = _read_viewer_html()
     snippet = f"<script>window.__ROS2_VIEWER_CONFIG__={payload};</script>"
     idx = html.find("<script")
     if idx == -1:
         return html + snippet
     return html[:idx] + snippet + html[idx:]
 
+
+def get_viewer_html(config: dict | None = None) -> str:
+    html = _render_viewer_html(config) if config else None
+    if html is None:
+        return _read_viewer_html()
+    _VIEWER_CONFIGS[_session_key()] = deepcopy(config)
+    return html
+
+
 def get_viewer_html_with_last_config() -> str:
+    # Render only: storing here would race with ros2_viewer_app in a worker thread.
     config = get_last_viewer_config()
-    return get_viewer_html(config) if config else _read_viewer_html()
-
-
-ROS2_VIEWER_APP_HTML = _read_viewer_html()
+    return (_render_viewer_html(config) if config else None) or _read_viewer_html()

@@ -1,143 +1,146 @@
-name: Docker images build and push
+name: Docker images
 
 on:
   pull_request:
-    branches:
-      - main
-      - dev
-      - 'stabilization/**'
+    branches: [dev, main, 'stabilization/**']
   push:
-    branches:
-      - main
-  workflow_dispatch:
-
+    branches: [main]
+    tags: ['[0-9][0-9][0-9][0-9]', '[0-9][0-9][0-9][0-9].[1-9]', '[0-9][0-9][0-9][0-9].[1-9][0-9]']
   schedule:
-    - cron: '0 4 * * 0'
+    - cron: '0 4 * * 0' # rebuild the latest release on current base images
+
+permissions:
+  contents: read
+
+concurrency:
+  # Releases and the weekly rebuild move the same tags, so they never overlap.
+  group: docker-${{ (github.event_name == 'schedule' || github.ref_type == 'tag') && 'release' || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  REPO: ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp
 
 jobs:
-  build_image:
-    if: github.event_name == 'pull_request' || github.event_name == 'schedule'
+  plan:
     runs-on: ubuntu-latest
-    strategy:
-      matrix:
-        ros_distro: [humble, jazzy]
-
+    timeout-minutes: 10
+    outputs:
+      ref: ${{ steps.plan.outputs.ref }}
+      suffixes: ${{ steps.plan.outputs.suffixes }} # tags to push are <distro><suffix>, "." is no suffix
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v5
-
-      - name: Docker build (${{ matrix.ros_distro }})
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - id: plan
         run: |
-          docker build -t ros2_mcp --build-arg ROS_DISTRO=${{ matrix.ros_distro }} .
+          newest=$(git tag --merged origin/main | grep -E '^[0-9]{4}(\.[1-9][0-9]?)?$' | sort -V | tail -1)
+          ref=$GITHUB_SHA suffixes=
+          fail() { echo "::error::$1"; exit 1; }
+          case "$GITHUB_EVENT_NAME:$GITHUB_REF_TYPE" in
+            push:branch) suffixes=-main ;;
+            schedule:*) ref=$newest suffixes=. want=200 ;;
+            push:tag)
+              ref=$GITHUB_REF_NAME suffixes=-$ref want=404
+              git merge-base --is-ancestor HEAD origin/main || fail "$ref is not on main"
+              [ "$ref" != "$newest" ] || suffixes="$suffixes ."
+              ;;
+          esac
+          if [ "$ref" != "$GITHUB_SHA" ]; then
+            git show "$ref:pyproject.toml" | grep -Fqx "version = \"$ref\"" || fail "$ref is not the version in its pyproject.toml"
+            # A release must not be on Docker Hub yet; the weekly rebuild needs one that is.
+            for distro in humble jazzy lyrical; do
+              status=$(curl -s -o /dev/null -w '%{http_code}' "https://hub.docker.com/v2/repositories/$REPO/tags/$distro-$ref") || true
+              [ "$status" = "$want" ] || fail "$distro-$ref: Docker Hub says HTTP $status, expected $want"
+            done
+          fi
+          echo "ref=$ref" >> "$GITHUB_OUTPUT"
+          echo "suffixes=$suffixes" >> "$GITHUB_OUTPUT"
 
-      - name: ROS 2 type support smoke test (${{ matrix.ros_distro }})
-        run: |
-          docker run --rm --entrypoint bash ros2_mcp -lc '
-            source /opt/ros/${{ matrix.ros_distro }}/setup.bash
-            source /root/wisevision_ws/install/setup.bash
-            /app/.venv/bin/python3 -c "from builtin_interfaces.msg import Time; from rclpy.serialization import serialize_message; Time.__import_type_support__(); serialize_message(Time(sec=1, nanosec=2)); print(\"ROS 2 type support smoke test passed\")"
-          '
-
-  build_and_push_arm64:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    name: Build & Push (ARM64)
-    runs-on: wisevision-runner
+  build:
+    needs: plan
+    name: build (${{ matrix.distro }}, ${{ matrix.runner }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    continue-on-error: ${{ matrix.distro == 'rolling' }}
     strategy:
+      fail-fast: false
       matrix:
-        ros_distro: [humble, jazzy]
-    container:
-      image: ubuntu:22.04
-
+        distro: [humble, jazzy, lyrical, rolling]
+        runner: [ubuntu-latest, ubuntu-24.04-arm]
+    env:
+      DISTRO: ${{ matrix.distro }}
+      SUFFIXES: ${{ needs.plan.outputs.suffixes }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Docker CLI
+      - uses: actions/checkout@v5
+        with:
+          ref: ${{ needs.plan.outputs.ref }}
+          persist-credentials: false
+      - name: Build
+        run: >-
+          docker build --pull -t ros2_mcp --build-arg ROS_DISTRO="$DISTRO"
+          --label org.opencontainers.image.revision="$(git rev-parse HEAD)" .
+      - name: Smoke test
         run: |
-          apt-get update
-          apt-get install -y docker.io
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+          for rmw in rmw_fastrtps_cpp rmw_cyclonedds_cpp rmw_zenoh_cpp; do
+            scripts/smoke_test.sh ros2_mcp "$rmw"
+          done
+      - if: github.event_name != 'pull_request'
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build & push ARM64 image
+      - name: Push the tested image
+        if: github.event_name != 'pull_request'
         run: |
-          docker buildx build \
-            --platform linux/arm64 \
-            --file Dockerfile \
-            --build-arg ROS_DISTRO=${{ matrix.ros_distro }} \
-            --tag ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp:${{ matrix.ros_distro }}-arm64 \
-            --push \
-            .
+          suffix=${SUFFIXES%% *}
+          image=$REPO:$DISTRO${suffix#.}-$(dpkg --print-architecture)
+          docker tag ros2_mcp "$image"
+          docker push "$image"
 
-  build_and_push_amd64: 
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    name: Build & Push (AMD64)
+  merge:
+    needs: [plan, build]
+    if: github.event_name != 'pull_request'
+    name: merge (${{ matrix.distro }})
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    continue-on-error: ${{ matrix.distro == 'rolling' }}
     strategy:
+      fail-fast: false
       matrix:
-        ros_distro: [humble, jazzy]
-
+        distro: [humble, jazzy, lyrical, rolling]
+    env:
+      DISTRO: ${{ matrix.distro }}
+      SUFFIXES: ${{ needs.plan.outputs.suffixes }}
     steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
+      - uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3
         with:
           username: ${{ secrets.DOCKER_HUB_USERNAME }}
           password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Build & push AMD64 image
+      - name: Create the multi-arch tags
         run: |
-          docker buildx build \
-            --platform linux/amd64 \
-            --file Dockerfile \
-            --build-arg ROS_DISTRO=${{ matrix.ros_distro }} \
-            --tag ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp:${{ matrix.ros_distro }}-amd64 \
-            --push \
-            .
+          # Every tag is made from the images of the first one, so two releases never mix.
+          suffix=${SUFFIXES%% *}
+          image=$REPO:$DISTRO${suffix#.}
+          for suffix in $SUFFIXES; do
+            tag=$REPO:$DISTRO${suffix#.}
+            docker buildx imagetools create -t "$tag" "$image"-{amd64,arm64}
+            [ "$tag" = "$image" ] || for arch in amd64 arm64; do
+              docker buildx imagetools create -t "$tag-$arch" "$image-$arch"
+            done
+            [ "$DISTRO$suffix" != lyrical. ] || docker buildx imagetools create -t "$REPO:latest" "$tag"
+          done
 
-  merge_manifests:
-    if: github.event_name == 'push' || github.event_name == 'workflow_dispatch'
-    name: Merge Images into Multi-Arch (Docker Hub)
-    runs-on: wisevision-runner
-    needs: [build_and_push_arm64, build_and_push_amd64]
-    strategy:
-      matrix:
-        ros_distro: [humble, jazzy]
-    container:
-      image: ubuntu:22.04
-
+  release:
+    needs: merge
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
     steps:
-      - name: Install Docker CLI
-        run: |
-          apt-get update
-          apt-get install -y docker.io
-
-      - name: Log in to Docker Hub
-        uses: docker/login-action@v3
-        with:
-          username: ${{ secrets.DOCKER_HUB_USERNAME }}
-          password: ${{ secrets.DOCKER_HUB_ACCESS_TOKEN }}
-
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@v3
-
-      - name: Merge ARM64 and AMD64 into one multi-arch tag (Docker Hub)
-        run: |
-          docker buildx imagetools create \
-            --tag ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp:${{ matrix.ros_distro }} \
-            ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp:${{ matrix.ros_distro }}-amd64 \
-            ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp:${{ matrix.ros_distro }}-arm64
-
-          docker buildx imagetools inspect ${{ secrets.DOCKER_HUB_USERNAME }}/ros2_mcp:${{ matrix.ros_distro }}
+      - name: Create the GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: gh release create "$GITHUB_REF_NAME" --title "Release $GITHUB_REF_NAME" --generate-notes

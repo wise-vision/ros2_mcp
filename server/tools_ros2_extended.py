@@ -1,5 +1,5 @@
 #
-#  Copyright (C) 2025 wisevision
+#  Copyright (C) 2026 wisevision
 #
 #  SPDX-License-Identifier: MPL-2.0
 #
@@ -7,7 +7,7 @@
 #  License, v. 2.0. If a copy of the MPL was not distributed with this
 #  file, You can obtain one at https://mozilla.org/MPL/2.0/.
 #
-from .tools_ros2 import get_ros
+from .tools_ros2 import SUBSCRIBE_DISCOVERY_NOTE, format_discovery, get_ros, without_blocking
 from .ros2_manager_extended import ExtendedROS2Manager, TopicSubscriptionConfig
 
 from collections.abc import Sequence
@@ -15,20 +15,25 @@ from mcp.types import (
     Tool,
     TextContent,
     ImageContent,
-    EmbeddedResource,
-    LoggingLevel,
 )
 
 import json
+import threading
+
+from .timed_publish import MAX_PUBLISH_DURATION_SEC, MAX_PUBLISH_FREQUENCY_HZ
 from .toolhandler import ToolHandler
 
 _ros_extended: ExtendedROS2Manager | None = None
+# Guard first-call singleton init across concurrent worker threads.
+_ros_extended_lock = threading.Lock()
 
 
 def get_ros_extended() -> ExtendedROS2Manager:
     global _ros_extended
     if _ros_extended is None or not _ros_extended.base_manager.node.context.ok():
-        _ros_extended = ExtendedROS2Manager(base_manager=get_ros())
+        with _ros_extended_lock:
+            if _ros_extended is None or not _ros_extended.base_manager.node.context.ok():
+                _ros_extended = ExtendedROS2Manager(base_manager=get_ros())
     return _ros_extended
 
 class SubscribeMultipleTopicsTool(ToolHandler):
@@ -38,7 +43,10 @@ class SubscribeMultipleTopicsTool(ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="Subscribe to multiple ROS 2 topics at once and return received messages.",
+            description=(
+                "Subscribe to multiple ROS 2 topics at once and return received messages. "
+                "Topics wait in parallel, each with its own receive window. " + SUBSCRIBE_DISCOVERY_NOTE
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -94,11 +102,10 @@ class SubscribeMultipleTopicsTool(ToolHandler):
                 continue
 
             count = topic_data.get("count", 0)
-            outputs.append(
-                TextContent(
-                    type="text", text=f"[{topic_name}] {count} messages received."
-                )
-            )
+            summary = f"[{topic_name}] {count} messages received."
+            if "discovery_wait_s" in topic_data:
+                summary += format_discovery(topic_data)
+            outputs.append(TextContent(type="text", text=summary))
 
             messages = topic_data.get("messages", [])
             for i, msg in enumerate(messages):
@@ -127,7 +134,10 @@ class PublishMultipleTopicsTool(ToolHandler):
     def get_tool_description(self):
         return Tool(
             name=self.name,
-            description="Publish messages to multiple ROS 2 topics simultaneously with optional frequency and duration.",
+            description=(
+                "Publish messages to multiple ROS 2 topics simultaneously with optional frequency and duration. "
+                f"Duration is capped at {MAX_PUBLISH_DURATION_SEC:g} seconds and frequency at {MAX_PUBLISH_FREQUENCY_HZ:g} Hz."
+            ),
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -145,12 +155,14 @@ class PublishMultipleTopicsTool(ToolHandler):
                                 },
                                 "frequency": {
                                     "type": "number",
-                                    "description": "Publishing frequency in Hz (optional)",
+                                    "maximum": MAX_PUBLISH_FREQUENCY_HZ,
+                                    "description": f"Publishing frequency in Hz (optional, maximum {MAX_PUBLISH_FREQUENCY_HZ:g})",
                                     "default": 1.0,
                                 },
                                 "duration": {
                                     "type": "number",
-                                    "description": "Duration in seconds to publish (optional)",
+                                    "maximum": MAX_PUBLISH_DURATION_SEC,
+                                    "description": f"Duration in seconds to publish (optional, maximum {MAX_PUBLISH_DURATION_SEC:g})",
                                     "default": 5.0,
                                 },
                             },
@@ -162,11 +174,11 @@ class PublishMultipleTopicsTool(ToolHandler):
             },
         )
 
-    def run_tool(self, args: dict) -> Sequence[TextContent]:
+    async def run_tool_async(self, args: dict) -> Sequence[TextContent]:
         topics_arg = args.get("topics", [])
 
-        ros = get_ros_extended()
-        result = ros.publish_multiple_topics(topics_arg)
+        ros = await without_blocking(get_ros_extended)
+        result = await ros.publish_multiple_topics(topics_arg)
 
         outputs: list[TextContent] = []
 
