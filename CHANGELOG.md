@@ -2,7 +2,7 @@
 
 All notable changes to ROS2 MCP are recorded here. Releases are tagged `YYMM`.
 
-## 2612 (2026-12-31)
+## 2612 (2027-01-02)
 
 ### Added
 - ROS 2 Lyrical Luth (LTS) full support and Docker images, plus best-effort `:rolling` images.
